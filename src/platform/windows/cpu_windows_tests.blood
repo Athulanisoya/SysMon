@@ -1,0 +1,15 @@
+namespace sysmon
+
+test "FILETIME preserves both unsigned halves across a low word rollover" {
+    assert ticks(FileTime { low: std.u32.MAX, high: 0 }) == 4_294_967_295
+    assert ticks(FileTime { low: 0, high: 1 }) == 4_294_967_296
+    assert ticks(FileTime { low: std.u32.MAX, high: std.u32.MAX }) == std.u64.MAX
+}
+
+test "GetSystemTimes returns valid cumulative counters on Windows" {
+    provide { WindowsCpu } {
+        assert WindowsCpu.group_count() > 0
+        let result = read_cpu()
+        assert result is .Ok(times) && times.kernel > 0 && times.kernel >= times.idle
+    }
+}

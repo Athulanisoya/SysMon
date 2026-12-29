@@ -1,0 +1,14 @@
+namespace sysmon
+
+// Exercise the Windows ABI independently of the standard library wrapper.
+priv extern service Kernel32 {
+    fn current_pid() -> u32 = "GetCurrentProcessId"
+}
+
+test "Win32 and Blood agree on the current process ID" {
+    provide { Kernel32 } {
+        let pid = Kernel32.current_pid()
+        assert pid != 0
+        assert pid == std.os.current_pid()
+    }
+}

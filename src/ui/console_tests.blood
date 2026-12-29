@@ -1,0 +1,27 @@
+namespace sysmon
+
+test "interactive CPU meter shows idle partial and full utilization" {
+    assert cpu_line(.Percent(0.0), .None, true).contains("[--------------------]")
+    assert cpu_line(.Percent(25.0), .None, true).contains("[#####---------------]")
+    assert cpu_line(.Percent(100.0), .None, true).contains("[####################]")
+    let stats = CpuStats { mean: 12.5, peak: 100.0 }
+    assert cpu_line(.Percent(33.3333), .Some(stats), false) == "CPU  33.3%    Avg  12.5%    Peak  100.0%"
+}
+
+test "missing CPU data carries a reason instead of a zero reading" {
+    assert cpu_line(.ReadFailed(5), .None, false).contains("Windows error 5")
+    assert cpu_line(.InvalidInterval, .None, false).contains("N/A")
+    assert cpu_line(.NewBaseline, .None, false).contains("N/A")
+}
+
+test "terminal refresh replaces the previous line and finishes with a newline" {
+    provide { std.sys.Stdio.Capture } {
+        write_cpu_line("measuring", true, false)?
+        write_cpu_line("done", true, true)?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.starts_with("\rmeasuring")
+        assert output.contains("\rdone")
+        assert output.ends_with("\n")
+        assert output.len() == 147
+    }
+}

@@ -1,0 +1,64 @@
+namespace sysmon
+
+/// Watch CPU utilization using Windows system time counters.
+@derive(Copy, cli.Command)
+@cli.Command(name: "SysMon", version: "0.1.0")
+priv struct Options {
+    @cli.Command(short: "i", long: "interval-ms", default: "1000", help: "Refresh interval in milliseconds (100 to 60000)")
+    interval_ms: u64
+    @cli.Command(short: "n", help: "Stop after N intervals (default runs until Ctrl+C)")
+    count: Option<u64>
+}
+
+priv fn monitor(options: Options) needs { WindowsCpu, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let interval_ns = options.interval_ms * 1_000_000
+    let limit = options.count ?? std.u64.MAX
+    let interactive = std.sys.Stdio.is_tty(1)
+    if WindowsCpu.group_count() > 1 {
+        std.sys.Stdio.eprintln("Multiple processor groups detected. CPU covers the primary group only.")
+    }
+    if interactive {
+        let pid = std.os.current_pid()
+        std.sys.Stdio.write_out("SysMon  |  PID $pid  |  ${options.interval_ms} ms  |  Last $HISTORY_SIZE intervals  |  Ctrl+C to stop\n")?
+        write_cpu_line("CPU  Measuring first interval...", true, false)?
+    }
+    let first = read_cpu()
+    let measured_at = std.sys.Clock.now()
+    if first is .Err(code) {
+        std.sys.Stdio.eprintln("Initial GetSystemTimes failed (Windows error $code)")
+    }
+    let sampler = cpu_sampler(first)
+    for i in 0..limit {
+        wait_for_sample(measured_at, interval_ns)
+        let current = read_cpu()
+        measured_at = std.sys.Clock.now()
+        let reading = record_cpu(mut sampler, current, measured_at)
+        let line = cpu_line(reading, cpu_stats(sampler.history), interactive)
+        write_cpu_line(line, interactive, i + 1 == limit)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    try {
+        let options = cli.parse<Options>(std.os.args())?
+        if options.interval_ms < 100 || options.interval_ms > 60_000 {
+            std.sys.Stdio.eprintln("--interval-ms must be between 100 and 60000")
+            return 2
+        }
+        if options.count == .Some(0) {
+            std.sys.Stdio.eprintln("--count must be positive")
+            return 2
+        }
+        provide { WindowsCpu } {
+            monitor(options)?
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .BrokenPipe { return 0 }
+            std.sys.Stdio.eprintln("SysMon output failed ($kind)")
+            1
+        },
+        usage => cli.report(usage),
+    }
+}

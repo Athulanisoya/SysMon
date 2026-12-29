@@ -1,0 +1,65 @@
+namespace sysmon
+
+test "default refresh is one second and the monitor runs continuously" {
+    let options = cli.parse<Options>([])?
+    assert options.interval_ms == 1000
+    assert options.count.is_none()
+}
+
+test "finite monitor writes one line per interval without waiting in real time" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.push_arg("--interval-ms")
+        std.sys.Env.Test.push_arg("250")
+        std.sys.Env.Test.push_arg("--count")
+        std.sys.Env.Test.push_arg("3")
+        assert main() == 0
+        assert std.sys.Clock.Test.reading() == 750_000_000
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.starts_with("CPU  ")
+        assert output.lines().len() == 3
+        assert !output.contains("\r")
+    }
+}
+
+test "a closed output pipe stops the monitor" {
+    provide { std.sys.Stdio.BrokenPipe, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.push_arg("-n")
+        std.sys.Env.Test.push_arg("3")
+        assert main() == 0
+        assert std.sys.Clock.Test.reading() == 1_000_000_000
+    }
+}
+
+test "bad refresh intervals and count fail before sleeping" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test } {
+        for value in ["0", "99", "60001", "bad"] {
+            std.sys.Env.Test.clear_args()
+            std.sys.Env.Test.push_arg("--interval-ms")
+            std.sys.Env.Test.push_arg(value)
+            std.sys.Env.Test.push_arg("-n")
+            std.sys.Env.Test.push_arg("1")
+            assert main() == 2
+        }
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("--count")
+        std.sys.Env.Test.push_arg("0")
+        assert main() == 2
+        assert std.sys.Clock.Test.reading() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert !std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "interactive mode shows the PID and waits for a baseline" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Env.Test.push_arg("-n")
+        std.sys.Env.Test.push_arg("1")
+        assert main() == 0
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        let pid = std.os.current_pid()
+        assert output.contains("PID $pid")
+        assert output.contains("Measuring first interval")
+        assert output.ends_with("\n")
+    }
+}

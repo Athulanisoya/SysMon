@@ -1,0 +1,50 @@
+namespace sysmon
+
+test "failed CPU read creates a gap and the next success only reestablishes the baseline" {
+    let first = CpuTimes { idle: 0, kernel: 0, user: 0 }
+    let second = CpuTimes { idle: 1, kernel: 1, user: 3 }
+    let third = CpuTimes { idle: 5, kernel: 5, user: 3 }
+    let sampler = cpu_sampler(.Ok(first))
+    assert sampler.history.is_empty()
+    assert record_cpu(mut sampler, .Err(5), 100) is .ReadFailed(code) && code == 5
+    assert record_cpu(mut sampler, .Ok(second), 200) is .NewBaseline
+    assert cpu_stats(sampler.history).is_none()
+    assert record_cpu(mut sampler, .Ok(third), 300) is .Percent(value) && value == 0.0
+    assert cpu_stats(sampler.history) is .Some(stats) && stats.mean == 0.0
+}
+
+test "invalid intervals are skipped and recovery uses the newest counter pair" {
+    let first = CpuTimes { idle: 10, kernel: 15, user: 2 }
+    let second = CpuTimes { idle: 13, kernel: 18, user: 3 }
+    let sampler = cpu_sampler(.Ok(first))
+    assert record_cpu(mut sampler, .Ok(second), 1) is .Percent(first_value) && first_value == 25.0
+    assert record_cpu(mut sampler, .Ok(first), 2) is .InvalidInterval
+    let third = CpuTimes { idle: 11, kernel: 18, user: 3 }
+    assert record_cpu(mut sampler, .Ok(third), 3) is .Percent(last_value) && last_value == 75.0
+    assert cpu_stats(sampler.history) is .Some(stats) && stats.mean == 50.0 && stats.peak == 75.0
+}
+
+test "CPU history drops the oldest readings including an expired peak" {
+    let sampler = cpu_sampler(.Ok(CpuTimes { idle: 0, kernel: 0, user: 0 }))
+    let _ = record_cpu(mut sampler, .Ok(CpuTimes { idle: 0, kernel: 0, user: 1 }), 0)
+    for i in 1..=HISTORY_SIZE {
+        let _ = record_cpu(mut sampler, .Ok(CpuTimes { idle: i, kernel: i, user: 1 }), i)
+    }
+    assert sampler.history.len() == HISTORY_SIZE
+    assert sampler.history.front() is .Some(oldest) && oldest.at_ns == 1
+    assert sampler.history.back() is .Some(newest) && newest.at_ns == HISTORY_SIZE
+    assert cpu_stats(sampler.history) is .Some(stats) && stats.peak == 0.0 && stats.mean == 0.0
+}
+
+test "refresh subtracts rendering time and does not queue catch-up samples" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(40))
+        wait_for_sample(0, 100_000_000)
+        assert std.sys.Clock.Test.reading() == 100_000_000
+        std.sys.Clock.Test.advance(std.time.millis(250))
+        wait_for_sample(100_000_000, 100_000_000)
+        assert std.sys.Clock.Test.reading() == 350_000_000
+        wait_for_sample(350_000_000, 100_000_000)
+        assert std.sys.Clock.Test.reading() == 450_000_000
+    }
+}

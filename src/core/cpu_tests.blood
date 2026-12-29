@@ -1,0 +1,39 @@
+namespace sysmon
+
+test "CPU uses consecutive counters and counts idle only once" {
+    let start = CpuTimes { idle: 200, kernel: 400, user: 600 }
+    assert cpu_percent(start, CpuTimes { idle: 275, kernel: 480, user: 620 }) == .Some(25.0)
+    assert cpu_percent(start, CpuTimes { idle: 250, kernel: 450, user: 600 }) == .Some(0.0)
+    assert cpu_percent(start, CpuTimes { idle: 200, kernel: 400, user: 650 }) == .Some(100.0)
+}
+
+test "CPU rejects stalled regressed inconsistent and overflowing intervals" {
+    let start = CpuTimes { idle: 2, kernel: 10, user: 5 }
+    assert cpu_percent(start, start).is_none()
+    assert cpu_percent(CpuTimes { idle: 1, kernel: 0, user: 0 }, start).is_none()
+    assert cpu_percent(start, CpuTimes { idle: 1, kernel: 12, user: 8 }).is_none()
+    assert cpu_percent(start, CpuTimes { idle: 2, kernel: 9, user: 8 }).is_none()
+    assert cpu_percent(start, CpuTimes { idle: 2, kernel: 12, user: 4 }).is_none()
+    assert cpu_percent(start, CpuTimes { idle: 5, kernel: 12, user: 8 }).is_none()
+    assert cpu_percent(start, CpuTimes { idle: 3, kernel: std.u64.MAX, user: 16 }).is_none()
+}
+
+test "CPU subtracts large counters before floating point conversion" {
+    let n = std.u64.MAX
+    let start = CpuTimes { idle: n - 4, kernel: n - 2, user: n - 2 }
+    assert cpu_percent(start, CpuTimes { idle: n - 3, kernel: n, user: n }) == .Some(75.0)
+}
+
+test "CPU percentage is bounded and independent of counter offsets" (seed: u64, mut t: std.Tape) {
+    let idle = t.pick(1_000_000)
+    let system = t.pick(1_000_000)
+    let user = t.uint_span(1, 1_000_000)
+    let offset = seed % 1_000_000_000
+    let start = CpuTimes { idle: offset, kernel: offset, user: offset }
+    let end = CpuTimes { idle: offset + idle, kernel: offset + idle + system, user: offset + user }
+    let percent = cpu_percent(start, end) ?? -1.0
+    assert percent >= 0.0 && percent <= 100.0
+    let expected = (system + user).to_f64() * 100.0
+    let error = percent * (idle + system + user).to_f64() - expected
+    assert error > -0.000001 && error < 0.000001
+}

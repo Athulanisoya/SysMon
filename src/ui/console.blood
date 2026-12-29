@@ -1,0 +1,39 @@
+namespace sysmon
+
+priv fn percentage(value: f64) -> str {
+    let number = std.text.fmt_f64_fixed(value, 1)
+    "$number%"
+}
+
+priv fn cpu_line(reading: CpuReading, stats: Option<CpuStats>, interactive: bool) -> str {
+    let line = "CPU  "
+    match reading {
+        .Percent(value) => {
+            if interactive {
+                let filled = std.f64.round(value / 5.0).to_u64()
+                let bar = std.text.repeat("#", filled)
+                let rest = std.text.repeat("-", 20 - filled)
+                line.push("[$bar$rest]  ")
+            }
+            line.push(percentage(value))
+            if stats is .Some(s) {
+                line.push("    Avg  ${percentage(s.mean)}    Peak  ${percentage(s.peak)}")
+            }
+        },
+        .ReadFailed(code) => line.push("N/A    GetSystemTimes failed (Windows error $code)"),
+        .NewBaseline => line.push("N/A    Rebuilding baseline"),
+        .InvalidInterval => line.push("N/A    Invalid counter interval"),
+    }
+    line
+}
+
+priv fn write_cpu_line(line: str, interactive: bool, last: bool)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if interactive {
+        let padding = if line.len() < 72 { std.text.repeat(" ", 72 - line.len()) } else { "" }
+        let end = if last { "\n" } else { "" }
+        std.sys.Stdio.write_out("\r$line$padding$end")?
+    } else {
+        std.sys.Stdio.write_out("$line\n")?
+    }
+}

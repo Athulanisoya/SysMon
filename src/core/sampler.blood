@@ -1,0 +1,78 @@
+namespace sysmon
+
+priv const HISTORY_SIZE: u64 = 60
+
+@derive(Copy)
+priv enum CpuReading {
+    Percent(f64)
+    ReadFailed(u32)
+    NewBaseline
+    InvalidInterval
+}
+
+@derive(Copy)
+priv struct CpuSample {
+    at_ns: u64
+    reading: CpuReading
+}
+
+priv struct CpuSampler {
+    previous: Result<CpuTimes, u32>
+    history: std.VecDeque<CpuSample>
+}
+
+priv fn cpu_sampler(first: Result<CpuTimes, u32>) -> CpuSampler {
+    CpuSampler { previous: first, history: std.VecDeque.with_capacity<CpuSample>(HISTORY_SIZE) }
+}
+
+priv fn cpu_interval(previous: Result<CpuTimes, u32>, current: Result<CpuTimes, u32>) -> CpuReading {
+    match (previous, current) {
+        (_, .Err(code)) => .ReadFailed(code),
+        (.Err(_), .Ok(_)) => .NewBaseline,
+        (.Ok(before), .Ok(after)) => match cpu_percent(before, after) {
+            .Some(value) => .Percent(value),
+            .None => .InvalidInterval,
+        },
+    }
+}
+
+priv fn record_cpu(mut sampler: CpuSampler, current: Result<CpuTimes, u32>, at_ns: u64) -> CpuReading {
+    let reading = cpu_interval(sampler.previous, current)
+    // Always advance, even on failure. Never average across a gap.
+    sampler.previous = current
+    if sampler.history.len() == HISTORY_SIZE {
+        let _ = sampler.history.pop_front()
+    }
+    sampler.history.push_back(CpuSample { at_ns, reading })
+    reading
+}
+
+@derive(Copy)
+priv struct CpuStats {
+    mean: f64
+    peak: f64
+}
+
+priv fn cpu_stats(history: std.VecDeque<CpuSample>) -> Option<CpuStats> {
+    let sum = 0.0
+    let peak = 0.0
+    let count: u64 = 0
+    for i in 0..history.len() {
+        if history.get(i) is .Some(sample) && sample.reading is .Percent(value) {
+            count += 1
+            sum += value
+            if value > peak { peak = value }
+        }
+    }
+    if count == 0 { return .None }
+    .Some(CpuStats { mean: sum / count.to_f64(), peak })
+}
+
+// Account for time spent rendering. A late frame starts a fresh interval.
+priv fn wait_for_sample(start_ns: u64, interval_ns: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let elapsed = if now >= start_ns { now - start_ns } else { 0 }
+    if elapsed < interval_ns {
+        std.sys.Clock.sleep(std.time.nanos(interval_ns - elapsed))
+    }
+}

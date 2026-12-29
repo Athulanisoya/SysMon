@@ -1,0 +1,28 @@
+namespace sysmon
+
+// Cumulative 100 ns ticks. Windows counts idle time as part of kernel time.
+@derive(Copy)
+priv struct CpuTimes {
+    idle: u64
+    kernel: u64
+    user: u64
+}
+
+priv fn cpu_percent(before: CpuTimes, after: CpuTimes) -> Option<f64> {
+    if before.idle > before.kernel || after.idle > after.kernel {
+        return .None
+    }
+    if after.idle < before.idle || after.kernel < before.kernel || after.user < before.user {
+        return .None
+    }
+    let idle = after.idle - before.idle
+    let kernel = after.kernel - before.kernel
+    let user = after.user - before.user
+    if idle > kernel || user > std.u64.MAX - kernel {
+        return .None
+    }
+    let total = kernel + user
+    if total == 0 { return .None }
+    let busy = total - idle
+    .Some(100.0 * (busy.to_f64() / total.to_f64()))
+}
