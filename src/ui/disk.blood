@@ -1,0 +1,63 @@
+namespace sysmon
+
+// Reserve the final cell for a truncation mark. Keep Unicode clusters together.
+priv fn fit_label(label: str, cells: u64) -> str {
+    if cells == 0 { return "" }
+    if std.text.str_width(label) <= cells { return label.clone() }
+    let at: u64 = 0
+    let width: u64 = 0
+    while at < label.len() {
+        let cluster = std.text.cluster_in(label, at, label.len())
+        if width + cluster.width >= cells { break }
+        at = cluster.end
+        width += cluster.width
+    }
+    let prefix = label[..at]
+    "$prefix…"
+}
+
+priv fn disk_line(volume: DiskVolume, live: bool) -> str {
+    let label = match volume.label {
+        .Some(name) if name.is_empty() => "(unlabeled)",
+        .Some(name) => std.text.escape_term_hazards(name),
+        .None => "(no label data)",
+    }
+    let detail = match volume.reading {
+        .Capacity(d) => {
+            let used = gib(d.used, 2)
+            let total = gib(d.total, 2)
+            let available = gib(d.available, 2)
+            let numbers = "${percentage(d.percent)}  Used $used/$total GiB  Avail $available GiB"
+            // Prioritize the label and exact figures over the bar on large volumes.
+            if live && numbers.len() <= 48 {
+                "${meter(d.percent, 8)}$numbers"
+            } else if live && numbers.len() > 64 {
+                "${percentage(d.percent)}  $used/$total GiB  Avail $available GiB"
+            } else {
+                numbers
+            }
+        },
+        .ReadFailed(code) => "N/A    GetDiskFreeSpaceExW failed (Windows error $code)",
+        .Invalid => "N/A    Invalid disk capacity",
+    }
+    let prefix = "Disk ${volume.drive} "
+    if live {
+        let fixed = prefix.len() + detail.len() + 1
+        if fixed >= 79 { return "$prefix$detail" }
+        let short = fit_label(label, 79 - fixed)
+        return "$prefix$short $detail"
+    }
+    "$prefix$label  $detail"
+}
+
+priv fn append_disks(mut lines: Vec<str>, disks: Result<Vec<DiskVolume>, u32>, live: bool) {
+    match disks {
+        .Ok(volumes) => {
+            if volumes.is_empty() { lines.push("Disk  N/A    No local drives") }
+            for volume in volumes {
+                lines.push(disk_line(volume, live))
+            }
+        },
+        .Err(code) => lines.push("Disk  N/A    Drive discovery failed (Windows error $code)"),
+    }
+}

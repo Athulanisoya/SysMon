@@ -20,6 +20,7 @@ test "finite monitor writes one line per interval without waiting in real time" 
         for row in output.lines() {
             assert row.contains("  |  RAM  ")
             assert row.contains("  |  SysMon virtual  ")
+            assert row.contains("  |  Disk ")
         }
         assert !output.contains("\r")
     }

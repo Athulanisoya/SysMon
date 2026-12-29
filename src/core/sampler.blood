@@ -7,17 +7,18 @@ priv struct SystemSample {
     cpu_at_ns: u64
     memory: MemoryReading
     memory_at_ns: u64
+    disks: Result<Vec<DiskVolume>, u32>
 }
 
-// Timestamp each call separately. CPU covers an interval, RAM is a snapshot.
+// CPU covers an interval. RAM and each drive have their own acquisition time.
 priv fn sample_system(mut sampler: CpuSampler) -> SystemSample
-    needs { WindowsCpu, WindowsMemory, std.sys.Clock } {
+    needs { WindowsCpu, WindowsMemory, WindowsDisk, std.sys.Clock } {
     let counters = read_cpu()
     let cpu_at_ns = std.sys.Clock.now()
     let memory = read_memory()
     let memory_at_ns = std.sys.Clock.now()
     let cpu = record_cpu(mut sampler, counters, cpu_at_ns)
-    SystemSample { cpu, cpu_at_ns, memory, memory_at_ns }
+    SystemSample { cpu, cpu_at_ns, memory, memory_at_ns, disks: read_disks() }
 }
 
 @derive(Copy)

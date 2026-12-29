@@ -5,10 +5,10 @@ priv fn percentage(value: f64) -> str {
     "$number%"
 }
 
-priv fn meter(value: f64) -> str {
-    let filled = std.f64.round(value / 5.0).to_u64()
+priv fn meter(value: f64, width: u64) -> str {
+    let filled = std.f64.round(value * width.to_f64() / 100.0).to_u64()
     let bar = std.text.repeat("#", filled)
-    let rest = std.text.repeat("-", 20 - filled)
+    let rest = std.text.repeat("-", width - filled)
     "[$bar$rest]  "
 }
 
@@ -16,7 +16,7 @@ priv fn cpu_line(reading: CpuReading, stats: Option<CpuStats>, interactive: bool
     let line = "CPU  "
     match reading {
         .Percent(value) => {
-            if interactive { line.push(meter(value)) }
+            if interactive { line.push(meter(value, 20)) }
             line.push(percentage(value))
             if stats is .Some(s) {
                 line.push("    Avg  ${percentage(s.mean)}    Peak  ${percentage(s.peak)}")
@@ -38,7 +38,7 @@ priv fn memory_lines(reading: MemoryReading, live: bool) -> (str, str) {
     let address = "SysMon virtual  "
     match reading {
         .Snapshot(m) => {
-            if live { ram.push(meter(m.percent)) }
+            if live { ram.push(meter(m.percent, 20)) }
             ram.push(percentage(m.percent))
             ram.push("   Used ${gib(m.used, 2)}/${gib(m.total, 2)} GiB   Avail ${gib(m.available, 2)} GiB")
             address.push("${gib(m.virtual_available, 3)} GiB available / ${gib(m.virtual_total, 3)} GiB total")
@@ -55,17 +55,34 @@ priv fn memory_lines(reading: MemoryReading, live: bool) -> (str, str) {
     (ram, address)
 }
 
-priv fn write_frame(cpu: str, memory: MemoryReading, live: bool, replace_previous: bool)
-    needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn write_frame(move cpu: str, memory: MemoryReading, disks: Result<Vec<DiskVolume>, u32>,
+    live: bool, previous_rows: u64) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let (ram, address) = memory_lines(memory, live)
-    if live {
-        // Three rows per frame. Clear each row so shorter readings leave no residue.
-        let esc = ""
-        std.text.push_char(mut esc, std.text.Char(27))
-        let up = if replace_previous { "$esc[3A" } else { "" }
-        let clear = "\r$esc[2K"
-        std.sys.Stdio.write_out("$up$clear$cpu\n$clear$ram\n$clear$address\n")?
-    } else {
-        std.sys.Stdio.write_out("$cpu  |  $ram  |  $address\n")?
+    let lines: Vec<str> = []
+    lines.push(move cpu)
+    lines.push(move ram)
+    lines.push(move address)
+    append_disks(mut lines, disks, live)
+    if !live {
+        let row = std.text.join(lines, "  |  ")
+        std.sys.Stdio.write_out("$row\n")?
+        return 0
     }
+
+    // Return to the start of the previous frame, including any drives since removed.
+    let esc = ""
+    std.text.push_char(mut esc, std.text.Char(27))
+    let frame = ""
+    if previous_rows > 0 { frame.push("$esc[${previous_rows}A") }
+    let clear = "\r$esc[2K"
+    for line in lines {
+        frame.push("$clear$line\n")
+    }
+    if previous_rows > lines.len() {
+        let stale = previous_rows - lines.len()
+        frame.push(std.text.repeat("$clear\n", stale))
+        frame.push("$esc[${stale}A")
+    }
+    std.sys.Stdio.write_out(frame)?
+    lines.len()
 }

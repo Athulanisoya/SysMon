@@ -1,0 +1,64 @@
+namespace sysmon
+
+priv fn test_volume() -> DiskVolume {
+    let gibibyte: u64 = 1_073_741_824
+    DiskVolume {
+        drive: "C:", label: .Some("Data"),
+        reading: disk_reading(40 * gibibyte, 30 * gibibyte, 30 * gibibyte), at_ns: 1,
+    }
+}
+
+test "disk shows drive label percentage and GiB figures in one row" {
+    let v = test_volume()
+    assert disk_line(v, false) == "Disk C: Data  25.0%  Used 10.00/40.00 GiB  Avail 30.00 GiB"
+    assert disk_line(v, true).contains("[##------]  25.0%")
+}
+
+test "label loss and missing labels preserve usable disk figures" {
+    let v = test_volume()
+    v.label = .None
+    assert disk_line(v, false).contains("(no label data)  25.0%")
+    v.label = .Some("")
+    assert disk_line(v, false).contains("(unlabeled)  25.0%")
+    v.reading = .Invalid
+    assert disk_line(v, false).contains("N/A    Invalid disk capacity")
+}
+
+test "terminal labels respect Unicode cell boundaries and cannot inject rows" {
+    let v = test_volume()
+    v.label = .Some("音楽\n資料\rMusic Library Archive")
+    let live = disk_line(v, true)
+    assert std.text.str_width(live) < 80
+    assert live.contains("…") && !live.contains("\n") && !live.contains("\r")
+    let plain = disk_line(v, false)
+    assert plain.contains("音楽\\n資料\\rMusic Library Archive")
+    assert fit_label("音楽abc", 4) == "音…"
+    v.reading = disk_reading(std.u64.MAX, std.u64.MAX / 2, std.u64.MAX)
+    assert std.text.str_width(disk_line(v, true)) < 80
+}
+
+test "one inaccessible drive leaves other drives and metrics visible" {
+    let blocked = DiskVolume { drive: "D:", label: .None, reading: .ReadFailed(21), at_ns: 2 }
+    provide { std.sys.Stdio.Capture } {
+        let _ = write_frame("CPU  5.0%", memory_reading(100, 50, 10, 5), .Ok([test_volume(), move blocked]), false, 0)?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.lines().len() == 1
+        assert output.contains("CPU  5.0%") && output.contains("RAM  50.0%")
+        assert output.contains("Disk C: Data  25.0%") && output.contains("Disk D:")
+        assert output.contains("GetDiskFreeSpaceExW failed (Windows error 21)")
+    }
+}
+
+test "redraw adjusts the cursor and clears stale rows when drive count changes" {
+    provide { std.sys.Stdio.Capture } {
+        let first = write_frame("CPU", .Invalid, .Ok([test_volume()]), true, 0)?
+        let second = write_frame("CPU", .Invalid, .Ok([test_volume(), test_volume()]), true, first)?
+        assert first == 4 && second == 5
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("[4A")
+        std.sys.Stdio.Capture.clear_stdout()
+        let third = write_frame("CPU", .Invalid, .Ok([test_volume()]), true, second)?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert third == 4 && output.contains("[5A")
+        assert output.contains("[2K\n") && output.ends_with("[1A")
+    }
+}

@@ -1,0 +1,30 @@
+namespace sysmon
+
+test "disk usage uses caller capacity and availability under quotas" {
+    let reading = disk_reading(100, 25, 400)
+    assert reading is .Capacity(d) && d.used == 75 && d.percent == 75.0 && d.available == 25
+}
+
+test "disk usage handles empty full and large capacities without truncation" {
+    assert disk_reading(10, 10, 10) is .Capacity(empty) && empty.used == 0 && empty.percent == 0.0
+    assert disk_reading(10, 0, 0) is .Capacity(full) && full.used == 10 && full.percent == 100.0
+    let total = std.u64.MAX
+    assert disk_reading(total, total - 1, total) is .Capacity(large) && large.used == 1 && large.percent > 0.0
+}
+
+test "invalid disk capacities cannot underflow or divide by zero" {
+    assert disk_reading(0, 0, 0) is .Invalid
+    assert disk_reading(1, 2, 2) is .Invalid
+    assert disk_reading(10, 6, 5) is .Invalid
+}
+
+test "disk percentage is bounded and independent of spare quota headroom" (seed: u64, mut t: std.Tape) {
+    let total = t.uint_span(1, std.u64.MAX)
+    let available = t.uint_span(0, total)
+    let free = t.uint_span(available, std.u64.MAX)
+    let result = disk_reading(total, available, free)
+    assert result is .Capacity(d) && d.used + d.available == total && d.available == available
+    assert result is .Capacity(p) && p.percent >= 0.0 && p.percent <= 100.0
+    let other = disk_reading(total, available, std.u64.MAX)
+    assert result is .Capacity(a) && other is .Capacity(b) && a.percent == b.percent
+}

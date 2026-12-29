@@ -1,0 +1,36 @@
+namespace sysmon
+
+test "invalid Windows path carries the disk error code" {
+    provide { WindowsDisk } {
+        let invalid = std.sys.utf8_to_utf16_nul("?:\\")
+        assert read_space(invalid) is .ReadFailed(code) && code != 0
+    }
+}
+
+test "drive discovery includes A through Z and ignores reserved bits" {
+    assert drive_names(0).is_empty()
+    let letters = drive_names(33_554_437)
+    assert letters.len() == 3 && letters[0] == "A:" && letters[1] == "C:" && letters[2] == "Z:"
+    assert drive_names(std.u32.MAX).len() == 26
+    assert local_storage(2) && local_storage(3) && local_storage(6)
+    assert !local_storage(0) && !local_storage(1) && !local_storage(4) && !local_storage(5)
+}
+
+test "GetDiskFreeSpaceExW reads local Windows volumes and restores thread error mode" {
+    provide { WindowsDisk, std.sys.Clock.Test } {
+        let mode = WindowsDisk.error_mode()
+        let result = read_disks()
+        assert WindowsDisk.error_mode() == mode
+        assert result.is_ok()
+        if result is .Ok(volumes) {
+            let valid = false
+            for volume in volumes {
+                if volume.reading is .Capacity(d) {
+                    assert d.used + d.available == d.total && d.total > 0
+                    valid = true
+                }
+            }
+            assert valid
+        }
+    }
+}

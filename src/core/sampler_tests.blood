@@ -1,11 +1,18 @@
 namespace sysmon
 
-test "system sample keeps distinct acquisition times for CPU and memory" {
-    provide { WindowsCpu, WindowsMemory, std.sys.Clock.Test } {
+test "system sample keeps distinct acquisition times for CPU memory and disks" {
+    provide { WindowsCpu, WindowsMemory, WindowsDisk, std.sys.Clock.Test } {
         std.sys.Clock.Test.set_step(std.time.millis(2))
         let sampler = cpu_sampler(read_cpu())
         let sample = sample_system(mut sampler)
         assert sample.memory_at_ns == sample.cpu_at_ns + 2_000_000
+        if sample.disks is .Ok(volumes) {
+            let previous = sample.memory_at_ns
+            for volume in volumes {
+                assert volume.at_ns == previous + 2_000_000
+                previous = volume.at_ns
+            }
+        }
         assert sampler.history.back() is .Some(entry) && entry.at_ns == sample.cpu_at_ns
     }
 }

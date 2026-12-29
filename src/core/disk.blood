@@ -1,0 +1,34 @@
+namespace sysmon
+
+@derive(Copy)
+priv struct DiskStats {
+    total: u64
+    available: u64
+    used: u64
+    percent: f64
+}
+
+@derive(Copy)
+priv enum DiskReading {
+    Capacity(DiskStats)
+    ReadFailed(u32)
+    Invalid
+}
+
+priv struct DiskVolume {
+    drive: str
+    label: Option<str>
+    reading: DiskReading
+    at_ns: u64
+}
+
+// The caller's capacity and available bytes share the same quota scope.
+// Volume-wide free space can exceed this caller's entire capacity.
+priv fn disk_reading(total: u64, available: u64, volume_free: u64) -> DiskReading {
+    if total == 0 || available > total || available > volume_free {
+        return .Invalid
+    }
+    let used = total - available
+    let percent = 100.0 * (used.to_f64() / total.to_f64())
+    .Capacity(DiskStats { total, available, used, percent })
+}

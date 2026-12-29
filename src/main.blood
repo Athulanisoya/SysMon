@@ -1,6 +1,6 @@
 namespace sysmon
 
-/// Watch CPU utilization, physical RAM and SysMon's virtual address space.
+/// Watch CPU utilization, physical RAM, virtual address space and local disk capacity.
 @derive(Copy, cli.Command)
 @cli.Command(name: "SysMon", version: "0.1.0")
 priv struct Options {
@@ -11,7 +11,7 @@ priv struct Options {
 }
 
 priv fn monitor(options: Options)
-    needs { WindowsCpu, WindowsMemory, WindowsConsole, std.sys.Clock, std.sys.Stdio }
+    needs { WindowsCpu, WindowsMemory, WindowsDisk, WindowsConsole, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError } {
     let interval_ns = options.interval_ms * 1_000_000
     let limit = options.count ?? std.u64.MAX
@@ -26,11 +26,12 @@ priv fn monitor(options: Options)
         std.sys.Stdio.eprintln("Initial GetSystemTimes failed (Windows error $code)")
     }
     let sampler = cpu_sampler(first)
+    let rows: u64 = 0
     if interactive {
         let pid = std.os.current_pid()
         std.sys.Stdio.write_out("SysMon  |  PID $pid  |  ${options.interval_ms} ms  |  CPU window $HISTORY_SIZE  |  Ctrl+C to stop\n")?
         if redraw {
-            write_frame("CPU  Measuring first interval...", read_memory(), true, false)?
+            rows = write_frame("CPU  Measuring first interval...", read_memory(), read_disks(), true, 0)?
         } else {
             std.sys.Stdio.write_out("CPU  Measuring first interval...\n")?
         }
@@ -40,7 +41,7 @@ priv fn monitor(options: Options)
         let sample = sample_system(mut sampler)
         measured_at = sample.cpu_at_ns
         let cpu = cpu_line(sample.cpu, cpu_stats(sampler.history), redraw)
-        write_frame(cpu, sample.memory, redraw, true)?
+        rows = write_frame(move cpu, sample.memory, sample.disks, redraw, rows)?
     }
 }
 
@@ -55,7 +56,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
             std.sys.Stdio.eprintln("--count must be positive")
             return 2
         }
-        provide { WindowsCpu, WindowsMemory, WindowsConsole } {
+        provide { WindowsCpu, WindowsMemory, WindowsDisk, WindowsConsole } {
             monitor(options)?
         }
         0
