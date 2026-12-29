@@ -1,5 +1,15 @@
 namespace sysmon
 
+test "system sample keeps distinct acquisition times for CPU and memory" {
+    provide { WindowsCpu, WindowsMemory, std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.millis(2))
+        let sampler = cpu_sampler(read_cpu())
+        let sample = sample_system(mut sampler)
+        assert sample.memory_at_ns == sample.cpu_at_ns + 2_000_000
+        assert sampler.history.back() is .Some(entry) && entry.at_ns == sample.cpu_at_ns
+    }
+}
+
 test "failed CPU read creates a gap and the next success only reestablishes the baseline" {
     let first = CpuTimes { idle: 0, kernel: 0, user: 0 }
     let second = CpuTimes { idle: 1, kernel: 1, user: 3 }

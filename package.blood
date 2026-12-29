@@ -5,6 +5,10 @@ Package {
     entry: "sysmon.main"
     caps: [.Stdio, .Clock, .Env]
     ffi: Ffi {
-        symbols: ["GetCurrentProcessId", "GetSystemTimes", "GetLastError", "GetActiveProcessorGroupCount"]
+        symbols: [
+            "GetCurrentProcessId", "GetSystemTimes", "GetLastError",
+            "GetActiveProcessorGroupCount", "GlobalMemoryStatusEx",
+            "GetStdHandle", "GetConsoleMode"
+        ]
     }
 }

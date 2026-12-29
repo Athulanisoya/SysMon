@@ -1,0 +1,23 @@
+namespace sysmon
+
+@repr(transparent)
+@derive(Copy)
+priv struct ConsoleHandle {
+    priv raw: u64
+}
+
+priv extern service WindowsConsole {
+    fn standard_handle(which: u32) -> Option<ConsoleHandle> = "GetStdHandle"
+    fn mode(handle: ConsoleHandle, mut flags: u32) -> i32 = "GetConsoleMode"
+}
+
+// Leave console settings alone. Only use cursor movement if already supported.
+priv fn supports_redraw() -> bool needs { WindowsConsole } {
+    let stdout: u32 = std.u32.MAX - 10
+    let .Some(handle) = WindowsConsole.standard_handle(stdout) else { return false }
+    if handle.raw == std.u64.MAX { return false }
+    let flags: u32 = 0
+    if WindowsConsole.mode(handle, mut flags) == 0 { return false }
+    // ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    (flags & 5) == 5
+}

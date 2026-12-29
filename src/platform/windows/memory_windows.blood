@@ -1,0 +1,30 @@
+namespace sysmon
+
+// sysinfoapi.h MEMORYSTATUSEX. Keep all fields in SDK order, including
+// the unused commit limits and reserved field, so Windows can write the full record.
+@repr(C)
+@derive(Copy)
+priv struct MemoryStatusEx {
+    length: u32
+    memory_load: u32 = 0
+    total_phys: u64 = 0
+    avail_phys: u64 = 0
+    total_page_file: u64 = 0
+    avail_page_file: u64 = 0
+    total_virtual: u64 = 0
+    avail_virtual: u64 = 0
+    avail_extended_virtual: u64 = 0
+}
+
+priv extern service WindowsMemory {
+    fn status(mut buffer: MemoryStatusEx) -> i32 = "GlobalMemoryStatusEx"
+    fn last_error() -> u32 = "GetLastError"
+}
+
+priv fn read_memory() -> MemoryReading needs { WindowsMemory } {
+    let buffer = MemoryStatusEx { length: std.mem.size_of<MemoryStatusEx>().to_u32() }
+    if WindowsMemory.status(mut buffer) == 0 {
+        return .ReadFailed(WindowsMemory.last_error())
+    }
+    memory_reading(buffer.total_phys, buffer.avail_phys, buffer.total_virtual, buffer.avail_virtual)
+}

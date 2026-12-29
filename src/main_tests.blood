@@ -17,6 +17,10 @@ test "finite monitor writes one line per interval without waiting in real time" 
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.starts_with("CPU  ")
         assert output.lines().len() == 3
+        for row in output.lines() {
+            assert row.contains("  |  RAM  ")
+            assert row.contains("  |  SysMon virtual  ")
+        }
         assert !output.contains("\r")
     }
 }

@@ -1,7 +1,8 @@
 # SysMon for Windows
 
-**Phase 2A · Live CPU utilization**  
-SysMon samples Windows CPU time once per second by default. The console shows current utilization and the mean and peak for the latest 60 intervals. The program is written in Blood and uses Kernel32 directly. There are no external packages, native shims, worker threads or data files.
+**Phase 2B · Live CPU and memory monitoring**
+
+SysMon samples CPU time and physical RAM once per second by default. It also reports the virtual address space available to SysMon itself. The program uses Blood and Windows APIs directly, with no external packages, native shims, worker threads or data files.
 
 ## Run the monitor
 
@@ -11,12 +12,16 @@ From the project root in PowerShell, run the built executable. Press **Ctrl+C** 
 .\build\SysMon.exe
 ```
 
-The first call establishes a baseline. The first percentage appears after one interval. A terminal refreshes one line in place. Here is one reading from a live run at 250 ms.
+On a Windows terminal with virtual terminal processing enabled, RAM appears immediately. CPU utilization needs two reads, so the first percentage appears after one interval. The three rows refresh in place. Use a terminal at least 80 columns wide to avoid wrapping on typical machines.
 
 ```text
-SysMon  |  PID 42412  |  250 ms  |  Last 60 intervals  |  Ctrl+C to stop
-CPU  [#-------------------]  3.6%    Avg  3.1%    Peak  3.6%
+SysMon  |  PID 46688  |  250 ms  |  CPU window 60  |  Ctrl+C to stop
+CPU  [#-------------------]  4.1%    Avg  4.1%    Peak  4.1%
+RAM  [############--------]  62.4%   Used 14.63/23.43 GiB   Avail 8.81 GiB
+SysMon virtual  131067.918 GiB available / 131072.000 GiB total
 ```
+
+This reading came from a 250 ms run. CPU average and peak cover the last 60 intervals. RAM shows used / total and available physical memory. Values are rounded independently, so the displayed parts can differ from the displayed total by 0.01 GiB.
 
 | Option | Meaning |
 | --- | --- |
@@ -29,7 +34,7 @@ CPU  [#-------------------]  3.6%    Avg  3.1%    Peak  3.6%
 .\build\SysMon.exe -i 1000 -n 5 | ForEach-Object { $_ }
 ```
 
-Pipes and files receive a separate text line per interval, without screen controls. Exit code 0 means completion or a closed output pipe, 1 means an output failure, and 2 means a usage error. A failed measurement produces `N/A` and sampling continues.
+Pipes, files and consoles without virtual terminal support receive one combined line per interval without cursor controls. Exit code 0 means completion or a closed output pipe, 1 means an output failure, and 2 means a usage error. If a collector fails, its fields show `N/A` with a reason. The other collector keeps reporting, and SysMon retries on the next interval.
 
 Ctrl+C uses the Windows console's interrupt handling. An isolated console test confirmed exit with status `0xC000013A`. A host that passes a literal control character as input may leave the monitor running. Use `--count` for automated runs.
 
@@ -41,12 +46,13 @@ Use PowerShell 7 beside [package.blood](package.blood). If a terminal predates t
 $env:Path = "$env:LOCALAPPDATA\Programs\Blood-0.0.26\bin;$env:ProgramFiles\LLVM\bin;$env:Path"
 ```
 
-The following commands stop on the first failed build step. Expect 19 passing tests, 1,024 generated cases in the additional property run, a successful check, zero lint findings and three live CPU readings.
+The following commands stop on the first failed build step. Expect 28 tests per suite, 1,024 generated cases for each percentage calculation, a successful check, zero lint findings and three combined readings.
 
 ```powershell
 New-Item -ItemType Directory -Force -Path .\build | Out-Null
 blood test --engine native &&
-    blood test --engine vm --seeds 1024 -k 'CPU percentage is bounded' &&
+    blood test --engine native --release &&
+    blood test --engine vm --seeds 1024 -k 'percentage is bounded' &&
     blood check &&
     blood lint &&
     blood build sysmon.main --target x86_64-pc-windows-msvc -o .\build\SysMon.exe &&
@@ -54,6 +60,19 @@ blood test --engine native &&
 ```
 
 For a quick iteration, run `blood test` and `blood run -- --interval-ms 250 --count 6`. Use `blood test --list` to see the individual tests.
+
+## How memory monitoring works
+
+[GlobalMemoryStatusEx](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-globalmemorystatusex) fills one [MEMORYSTATUSEX](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/ns-sysinfoapi-memorystatusex) per reading. Available RAM includes standby pages that Windows can reuse immediately.
+
+| Display | Windows value or calculation |
+| --- | --- |
+| Physical total and available | `ullTotalPhys` and `ullAvailPhys`, in bytes |
+| Used RAM | Total minus available, calculated as a 64-bit integer |
+| RAM utilization | `100 × (used / total)` from unrounded byte counts. Windows' `dwMemoryLoad` is an approximate whole percentage. |
+| SysMon virtual | `ullAvailVirtual` and `ullTotalVirtual` describe the calling process's user-mode address space. The large capacity is an address range, separate from physical RAM and the system commit limit. |
+
+One GiB is 1,073,741,824 bytes. SysMon rejects a zero capacity or an available count above its corresponding total before subtraction or division. A failed Windows call captures `GetLastError` immediately. A successful next read restores memory output without a baseline.
 
 ## How CPU utilization works
 
@@ -69,7 +88,7 @@ For example, a kernel delta of 80 ticks, a user delta of 20 and an idle delta of
 
 - **Scope.** On machines with up to 64 logical processors, Windows sums their times. Above 64, the API covers the calling thread's primary processor group. SysMon checks [the active group count](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getactiveprocessorgroupcount) at startup and warns on stderr if multiple groups are active.
 - **Missing readings.** When the API returns zero, the collector immediately obtains [the Windows error code](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-getlasterror). The next successful read establishes a fresh baseline. The sampler rejects backwards counters, inconsistent idle time, a zero total or an overflowing sum. Invalid intervals consume a history slot and are excluded from the mean and peak.
-- **Timing.** A single loop timestamps the end of each read with Blood's monotonic clock and sleeps for the interval remaining after processing and output. If output takes longer than the requested interval, the loop takes one fresh reading and resumes from that time. The in-memory history is a count-based window. The average is the arithmetic mean of valid percentages, with equal weight per sample.
+- **Timing.** The loop timestamps CPU and memory reads separately with Blood's monotonic clock. CPU describes the preceding interval, while RAM describes the instant of the memory call. The loop sleeps for the requested interval minus the time spent since the CPU read. If output takes longer than the requested interval, the loop takes one fresh reading and resumes from that time. The in-memory history is a count-based window. The average is the arithmetic mean of valid percentages, with equal weight per sample.
 
 ## Source and Blood concepts
 
@@ -77,21 +96,42 @@ All files share `namespace sysmon`. Sibling `*_tests.blood` files are omitted fr
 
 | Source | Role | Tests |
 | --- | --- | --- |
-| [src/main.blood](src/main.blood) | Parse arguments with `@derive(cli.Command)`, validate bounds, wire the Windows service and run the loop. | [CLI and simulated time](src/main_tests.blood) |
+| [src/main.blood](src/main.blood) | Parse arguments with `@derive(cli.Command)`, validate bounds, wire the Windows services and run the loop. | [CLI and simulated time](src/main_tests.blood) |
 | [src/platform/windows/cpu_windows.blood](src/platform/windows/cpu_windows.blood) | Declare the Windows ABI and convert each [FILETIME](https://learn.microsoft.com/en-us/windows/win32/api/minwinbase/ns-minwinbase-filetime) to a 64-bit tick count. | [Windows calls and word boundaries](src/platform/windows/cpu_windows_tests.blood) |
+| [src/platform/windows/memory_windows.blood](src/platform/windows/memory_windows.blood) | Define the SDK structure and call `GlobalMemoryStatusEx`. | [Structure size, alignment and a live read](src/platform/windows/memory_windows_tests.blood) |
+| [src/core/memory.blood](src/core/memory.blood) | Check capacities and calculate physical usage in bytes and percent. | [Boundary values and generated properties](src/core/memory_tests.blood) |
 | [src/core/cpu.blood](src/core/cpu.blood) | Validate counters and calculate the percentage without OS calls or output. | [Examples and generated properties](src/core/cpu_tests.blood) |
-| [src/core/sampler.blood](src/core/sampler.blood) | Advance the baseline, record timestamped samples in a bounded deque and summarize the window. | [Gaps, eviction and scheduling](src/core/sampler_tests.blood) |
-| [src/ui/console.blood](src/ui/console.blood) | Render a terminal meter or line-oriented output with one decimal place. | [Formatting and missing data](src/ui/console_tests.blood) |
+| [src/core/sampler.blood](src/core/sampler.blood) | Timestamp both readings, advance the CPU baseline and summarize its bounded history. | [Gaps, eviction and scheduling](src/core/sampler_tests.blood) |
+| [src/ui/console.blood](src/ui/console.blood) and [Windows console detection](src/platform/windows/console_windows.blood) | Render the meters, physical counts and process address space, or fall back to plain lines. | [Formatting and missing data](src/ui/console_tests.blood) |
 
-**Ownership and borrowing.** The sampler owns its deque. `record_cpu(mut sampler, ...)` borrows it exclusively while adding a sample. `cpu_stats` reads the history through a shared borrow. Small values such as `CpuTimes` are explicitly copyable. No history buffer is cloned for display.
+**Ownership and borrowing.** The Windows memory collector owns a fresh buffer. `WindowsMemory.status(mut buffer)` borrows it exclusively for the duration of the call. The returned snapshot contains numbers, so it retains no reference to that buffer. The combined `SystemSample` moves as a single value. The sampler owns its CPU history, which `cpu_stats` borrows for reading.
 
-**Typed effects and failure handling.** `needs` identifies the services a function uses. `main` supplies `WindowsCpu` through `provide`. The manifest grants standard I/O, clock and environment capabilities and explicitly names four Win32 imports. The collector returns `Result<CpuTimes, u32>` so a Windows error stays local to the sample. The math returns `Option<f64>` so a missing value cannot be mistaken for 0%. Output uses `fails { std.sys.IoError }` and `?`.
+**Typed effects and failure handling.** `needs` makes each function's dependencies visible. `main` supplies `WindowsCpu`, `WindowsMemory` and `WindowsConsole` through `provide`. The math functions require no OS access. `MemoryReading` distinguishes a valid snapshot, a failed call with a Windows error code and invalid counts. CPU uses `Result` for OS errors and `Option` for invalid intervals. Output errors propagate with `fails { std.sys.IoError }` and `?`.
 
-**Native interoperability.** Blood's [FFI](https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/ffi.md) maps each mutable `@repr(C)` argument to a distinct output pointer. Two ordered `u32` fields match the SDK's low and high DWORDs without an unaligned pointer cast. The Win32 BOOL return uses `i32`. The fourth import, `GetCurrentProcessId`, is also checked by the [Phase 1 interoperability test](src/platform/windows/interop_tests.blood).
+**Native interoperability.** The [manifest](package.blood) lists seven Win32 symbols. Blood's [FFI](https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/ffi.md) passes a mutable `@repr(C)` structure as a pointer. `MemoryStatusEx` contains two `u32` and seven `u64` fields in SDK order. Even the unused commit and reserved fields are needed for correct offsets and buffer size. `std.mem.size_of<MemoryStatusEx>()` supplies `dwLength`. Tests verify a size of 64 bytes and alignment of 8 on x64.
 
-**Testing.** `std.Tape` generates idle, busy-kernel and user components. A property checks the percentage bounds and reconstructs the known busy time from the result. `Clock.Test` advances without sleeping. `Stdio.Capture` checks both rendering modes. A native smoke test queries the real Windows counters. Run `blood guide testing`, `blood guide effects` and `blood guide ffi` to inspect the pinned compiler's rules.
+**Console output.** [GetStdHandle](https://learn.microsoft.com/en-us/windows/console/getstdhandle) and [GetConsoleMode](https://learn.microsoft.com/en-us/windows/console/getconsolemode) check for existing cursor-control support without altering terminal settings. [The interoperability test](src/platform/windows/interop_tests.blood) compares `GetCurrentProcessId` with Blood's PID wrapper.
+
+**Testing.** `std.Tape` generates counter components and byte counts. Properties check CPU bounds and reconstructed busy time, RAM bounds, and exact conservation of bytes. `Clock.Test` simulates refresh intervals and separate acquisition times. `Stdio.Capture` checks the terminal and plain-text formats, including partial failures. Run `blood guide testing`, `blood guide effects` and `blood guide ffi` for the pinned compiler's rules.
 
 ## Live validation
+
+The x64 build completed 100 combined readings at a requested 100 ms interval. The displayed physical total agreed with `Win32_OperatingSystem.TotalVisibleMemorySize` to 0.01 GiB. Available RAM differed from the Windows `Memory` counter by 2.58 MiB on average and 5.12 MiB at most in that run. The displayed value is rounded to 0.01 GiB and the readings occur at slightly different times.
+
+To check physical RAM on Windows with English performance counter names, compare each displayed `Avail` value with the last column.
+
+```powershell
+$os = Get-CimInstance -ClassName Win32_OperatingSystem -Property TotalVisibleMemorySize
+'Windows total {0:F2} GiB' -f ($os.TotalVisibleMemorySize / 1MB)
+$ram = [System.Diagnostics.PerformanceCounter]::new('Memory', 'Available Bytes', '', $true)
+try {
+    .\build\SysMon.exe -n 5 | ForEach-Object {
+        '{0}    Windows available {1:F2} GiB' -f $_, ($ram.RawValue / 1GB)
+    }
+} finally {
+    $ram.Dispose()
+}
+```
 
 To compare against Windows' aggregate processor-time counter on an English-language system, use the following PowerShell check. Localized installations may use different performance counter names. The two reads occur at slightly different times. Exact equality is not expected.
 
@@ -108,18 +148,16 @@ try {
 }
 ```
 
-On the development machine, eight one-second comparisons differed by 1.54 percentage points on average. Three five-second comparisons differed by 0.25 points on average. These are observations from short runs. The monitor's working set was about 4.7 MiB after seven one-second samples.
-
-To exercise the history past capacity, run `.\build\SysMon.exe -i 100 -n 100`. During verification, 100 lines arrived in 10.1 seconds without gaps. A separate calculation over the most recent 60 printed values matched each peak and mean within display precision. The eviction test covers the same rule with deterministic input.
+To exercise the history past capacity, run `.\build\SysMon.exe -i 100 -n 100`. During validation a separate calculation over the most recent 60 displayed CPU values matched each peak and mean within display precision. The eviction test checks the same rule with deterministic input.
 
 Inspect the native file with LLVM.
 
 ```powershell
 llvm-readobj --file-headers --coff-imports .\build\SysMon.exe |
-    Select-String 'Machine:|Subsystem:|KERNEL32.dll|GetSystemTimes|GetLastError|GetActiveProcessorGroupCount'
+    Select-String 'Machine:|Subsystem:|KERNEL32.dll|GetSystemTimes|GlobalMemoryStatusEx|GetLastError|GetActiveProcessorGroupCount|GetConsoleMode|GetStdHandle'
 ```
 
-The verified executable reports AMD64 and the Windows console subsystem. This phase covers aggregate CPU only. Per-core sampling, persistent storage, memory monitoring and the GUI remain outside this build.
+The verified executable reports AMD64 and the Windows console subsystem. This build covers aggregate CPU and memory. Per-core sampling, disk, network, persistent storage and the GUI remain outside this phase.
 
 ## Requirements
 
@@ -167,4 +205,4 @@ The original template prints `hello from sysmon`. This project uses the manifest
 
 ## Later phases
 
-The compiler's `blood guide packages` lists `ui`, `ui.app`, `bsqlite` and `sql.sqlite`. The [UI manifest](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/package.blood) includes a Windows C host. [bsqlite](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/bsqlite/README.md) implements SQLite file access in Blood and documents Windows locking limits. Neither has been built or tested here. A single CPU query needs no concurrent workers. Future independent collectors should retain separate sample timestamps.
+The compiler's `blood guide packages` lists `ui`, `ui.app`, `bsqlite` and `sql.sqlite`. The [UI manifest](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/package.blood) includes a Windows C host. [bsqlite](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/bsqlite/README.md) implements SQLite file access in Blood and documents Windows locking limits. Neither has been built or tested here. The two short Windows calls use one loop. If future collectors block, evaluate structured tasks and preserve separate timestamps.

@@ -5,16 +5,18 @@ priv fn percentage(value: f64) -> str {
     "$number%"
 }
 
+priv fn meter(value: f64) -> str {
+    let filled = std.f64.round(value / 5.0).to_u64()
+    let bar = std.text.repeat("#", filled)
+    let rest = std.text.repeat("-", 20 - filled)
+    "[$bar$rest]  "
+}
+
 priv fn cpu_line(reading: CpuReading, stats: Option<CpuStats>, interactive: bool) -> str {
     let line = "CPU  "
     match reading {
         .Percent(value) => {
-            if interactive {
-                let filled = std.f64.round(value / 5.0).to_u64()
-                let bar = std.text.repeat("#", filled)
-                let rest = std.text.repeat("-", 20 - filled)
-                line.push("[$bar$rest]  ")
-            }
+            if interactive { line.push(meter(value)) }
             line.push(percentage(value))
             if stats is .Some(s) {
                 line.push("    Avg  ${percentage(s.mean)}    Peak  ${percentage(s.peak)}")
@@ -27,13 +29,43 @@ priv fn cpu_line(reading: CpuReading, stats: Option<CpuStats>, interactive: bool
     line
 }
 
-priv fn write_cpu_line(line: str, interactive: bool, last: bool)
+priv fn gib(bytes: u64, digits: u64) -> str {
+    std.text.fmt_f64_fixed(bytes.to_f64() / 1_073_741_824.0, digits)
+}
+
+priv fn memory_lines(reading: MemoryReading, live: bool) -> (str, str) {
+    let ram = "RAM  "
+    let address = "SysMon virtual  "
+    match reading {
+        .Snapshot(m) => {
+            if live { ram.push(meter(m.percent)) }
+            ram.push(percentage(m.percent))
+            ram.push("   Used ${gib(m.used, 2)}/${gib(m.total, 2)} GiB   Avail ${gib(m.available, 2)} GiB")
+            address.push("${gib(m.virtual_available, 3)} GiB available / ${gib(m.virtual_total, 3)} GiB total")
+        },
+        .ReadFailed(code) => {
+            ram.push("N/A    GlobalMemoryStatusEx failed (Windows error $code)")
+            address.push("N/A")
+        },
+        .Invalid => {
+            ram.push("N/A    Invalid memory counters")
+            address.push("N/A")
+        },
+    }
+    (ram, address)
+}
+
+priv fn write_frame(cpu: str, memory: MemoryReading, live: bool, replace_previous: bool)
     needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if interactive {
-        let padding = if line.len() < 72 { std.text.repeat(" ", 72 - line.len()) } else { "" }
-        let end = if last { "\n" } else { "" }
-        std.sys.Stdio.write_out("\r$line$padding$end")?
+    let (ram, address) = memory_lines(memory, live)
+    if live {
+        // Three rows per frame. Clear each row so shorter readings leave no residue.
+        let esc = ""
+        std.text.push_char(mut esc, std.text.Char(27))
+        let up = if replace_previous { "$esc[3A" } else { "" }
+        let clear = "\r$esc[2K"
+        std.sys.Stdio.write_out("$up$clear$cpu\n$clear$ram\n$clear$address\n")?
     } else {
-        std.sys.Stdio.write_out("$line\n")?
+        std.sys.Stdio.write_out("$cpu  |  $ram  |  $address\n")?
     }
 }

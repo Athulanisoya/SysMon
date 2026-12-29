@@ -1,6 +1,6 @@
 namespace sysmon
 
-/// Watch CPU utilization using Windows system time counters.
+/// Watch CPU utilization, physical RAM and SysMon's virtual address space.
 @derive(Copy, cli.Command)
 @cli.Command(name: "SysMon", version: "0.1.0")
 priv struct Options {
@@ -10,17 +10,15 @@ priv struct Options {
     count: Option<u64>
 }
 
-priv fn monitor(options: Options) needs { WindowsCpu, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn monitor(options: Options)
+    needs { WindowsCpu, WindowsMemory, WindowsConsole, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
     let interval_ns = options.interval_ms * 1_000_000
     let limit = options.count ?? std.u64.MAX
     let interactive = std.sys.Stdio.is_tty(1)
+    let redraw = interactive && supports_redraw()
     if WindowsCpu.group_count() > 1 {
         std.sys.Stdio.eprintln("Multiple processor groups detected. CPU covers the primary group only.")
-    }
-    if interactive {
-        let pid = std.os.current_pid()
-        std.sys.Stdio.write_out("SysMon  |  PID $pid  |  ${options.interval_ms} ms  |  Last $HISTORY_SIZE intervals  |  Ctrl+C to stop\n")?
-        write_cpu_line("CPU  Measuring first interval...", true, false)?
     }
     let first = read_cpu()
     let measured_at = std.sys.Clock.now()
@@ -28,13 +26,21 @@ priv fn monitor(options: Options) needs { WindowsCpu, std.sys.Clock, std.sys.Std
         std.sys.Stdio.eprintln("Initial GetSystemTimes failed (Windows error $code)")
     }
     let sampler = cpu_sampler(first)
-    for i in 0..limit {
+    if interactive {
+        let pid = std.os.current_pid()
+        std.sys.Stdio.write_out("SysMon  |  PID $pid  |  ${options.interval_ms} ms  |  CPU window $HISTORY_SIZE  |  Ctrl+C to stop\n")?
+        if redraw {
+            write_frame("CPU  Measuring first interval...", read_memory(), true, false)?
+        } else {
+            std.sys.Stdio.write_out("CPU  Measuring first interval...\n")?
+        }
+    }
+    for _ in 0..limit {
         wait_for_sample(measured_at, interval_ns)
-        let current = read_cpu()
-        measured_at = std.sys.Clock.now()
-        let reading = record_cpu(mut sampler, current, measured_at)
-        let line = cpu_line(reading, cpu_stats(sampler.history), interactive)
-        write_cpu_line(line, interactive, i + 1 == limit)?
+        let sample = sample_system(mut sampler)
+        measured_at = sample.cpu_at_ns
+        let cpu = cpu_line(sample.cpu, cpu_stats(sampler.history), redraw)
+        write_frame(cpu, sample.memory, redraw, true)?
     }
 }
 
@@ -49,7 +55,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
             std.sys.Stdio.eprintln("--count must be positive")
             return 2
         }
-        provide { WindowsCpu } {
+        provide { WindowsCpu, WindowsMemory, WindowsConsole } {
             monitor(options)?
         }
         0

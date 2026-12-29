@@ -14,14 +14,36 @@ test "missing CPU data carries a reason instead of a zero reading" {
     assert cpu_line(.NewBaseline, .None, false).contains("N/A")
 }
 
-test "terminal refresh replaces the previous line and finishes with a newline" {
+test "memory shows used total and available GiB and identifies process virtual space" {
+    let gibibyte: u64 = 1_073_741_824
+    let memory = memory_reading(8 * gibibyte, 6 * gibibyte, 16 * gibibyte, 15 * gibibyte)
+    let (ram, address) = memory_lines(memory, true)
+    assert ram == "RAM  [#####---------------]  25.0%   Used 2.00/8.00 GiB   Avail 6.00 GiB"
+    assert address == "SysMon virtual  15.000 GiB available / 16.000 GiB total"
+}
+
+test "terminal refresh replaces all three rows even when a measurement fails" {
     provide { std.sys.Stdio.Capture } {
-        write_cpu_line("measuring", true, false)?
-        write_cpu_line("done", true, true)?
+        write_frame("CPU  Measuring", .Invalid, true, false)?
+        write_frame("CPU  10.0%", .ReadFailed(5), true, true)?
         let output = std.sys.Stdio.Capture.stdout_text()?
-        assert output.starts_with("\rmeasuring")
-        assert output.contains("\rdone")
-        assert output.ends_with("\n")
-        assert output.len() == 147
+        assert output.contains("[3A")
+        assert output.contains("CPU  10.0%")
+        assert output.contains("RAM  N/A    GlobalMemoryStatusEx failed (Windows error 5)")
+        assert output.ends_with("SysMon virtual  N/A\n")
+        assert output.lines().len() == 6
+    }
+}
+
+test "plain output keeps the successful metric when the other fails" {
+    provide { std.sys.Stdio.Capture } {
+        let memory = memory_reading(8, 4, 16, 12)
+        write_frame(cpu_line(.ReadFailed(5), .None, false), memory, false, true)?
+        write_frame(cpu_line(.Percent(75.0), .None, false), .Invalid, false, true)?
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 2
+        assert lines[0].contains("CPU  N/A") && lines[0].contains("RAM  50.0%")
+        assert lines[1].contains("CPU  75.0%") && lines[1].contains("RAM  N/A")
+        assert !lines[0].contains("\r") && !lines[1].contains("[3A")
     }
 }

@@ -2,6 +2,24 @@ namespace sysmon
 
 priv const HISTORY_SIZE: u64 = 60
 
+priv struct SystemSample {
+    cpu: CpuReading
+    cpu_at_ns: u64
+    memory: MemoryReading
+    memory_at_ns: u64
+}
+
+// Timestamp each call separately. CPU covers an interval, RAM is a snapshot.
+priv fn sample_system(mut sampler: CpuSampler) -> SystemSample
+    needs { WindowsCpu, WindowsMemory, std.sys.Clock } {
+    let counters = read_cpu()
+    let cpu_at_ns = std.sys.Clock.now()
+    let memory = read_memory()
+    let memory_at_ns = std.sys.Clock.now()
+    let cpu = record_cpu(mut sampler, counters, cpu_at_ns)
+    SystemSample { cpu, cpu_at_ns, memory, memory_at_ns }
+}
+
 @derive(Copy)
 priv enum CpuReading {
     Percent(f64)

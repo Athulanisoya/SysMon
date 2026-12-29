@@ -1,0 +1,30 @@
+namespace sysmon
+
+test "physical usage uses byte precision and retains the process address space" {
+    let result = memory_reading(16_000_000_000, 7_800_000_000, 140_737_488_355_328, 140_737_488_000_000)
+    assert result is .Snapshot(m) && m.used == 8_200_000_000 && m.total == 16_000_000_000
+    assert result is .Snapshot(p) && p.percent > 51.249999 && p.percent < 51.250001
+    assert result is .Snapshot(v) && v.virtual_total == 140_737_488_355_328 && v.virtual_available == 140_737_488_000_000
+}
+
+test "physical usage allows fully available and fully used memory" {
+    assert memory_reading(10, 10, 20, 20) is .Snapshot(empty) && empty.used == 0 && empty.percent == 0.0
+    assert memory_reading(10, 0, 20, 0) is .Snapshot(full) && full.used == 10 && full.percent == 100.0
+    let near_limit = memory_reading(std.u64.MAX, std.u64.MAX - 1, std.u64.MAX, 1)
+    assert near_limit is .Snapshot(small) && small.used == 1 && small.percent > 0.0
+}
+
+test "memory rejects zero totals and availability above capacity" {
+    assert memory_reading(0, 0, 100, 50) is .Invalid
+    assert memory_reading(100, 101, 200, 100) is .Invalid
+    assert memory_reading(100, 50, 0, 0) is .Invalid
+    assert memory_reading(100, 50, 200, 201) is .Invalid
+}
+
+test "memory percentage is bounded and used plus available equals total" (seed: u64, mut t: std.Tape) {
+    let total = t.uint_span(1, std.u64.MAX)
+    let available = t.uint_span(0, total)
+    let result = memory_reading(total, available, std.u64.MAX, seed)
+    assert result is .Snapshot(m) && m.used + m.available == total && m.available == available
+    assert result is .Snapshot(v) && v.percent >= 0.0 && v.percent <= 100.0
+}

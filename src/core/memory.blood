@@ -1,0 +1,28 @@
+namespace sysmon
+
+// Keep byte counts exact until display. Virtual sizes describe this process.
+@derive(Copy)
+priv struct MemoryStats {
+    total: u64
+    used: u64
+    available: u64
+    percent: f64
+    virtual_total: u64
+    virtual_available: u64
+}
+
+@derive(Copy)
+priv enum MemoryReading {
+    Snapshot(MemoryStats)
+    ReadFailed(u32)
+    Invalid
+}
+
+priv fn memory_reading(total: u64, available: u64, virtual_total: u64, virtual_available: u64) -> MemoryReading {
+    if total == 0 || available > total || virtual_total == 0 || virtual_available > virtual_total {
+        return .Invalid
+    }
+    let used = total - available
+    let percent = 100.0 * (used.to_f64() / total.to_f64())
+    .Snapshot(MemoryStats { total, used, available, percent, virtual_total, virtual_available })
+}

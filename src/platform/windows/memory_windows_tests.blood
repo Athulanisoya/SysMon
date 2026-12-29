@@ -1,0 +1,14 @@
+namespace sysmon
+
+test "MEMORYSTATUSEX matches the Windows x64 layout" {
+    assert std.mem.size_of<MemoryStatusEx>() == 64
+    assert std.mem.align_of<MemoryStatusEx>() == 8
+}
+
+test "GlobalMemoryStatusEx returns a valid live Windows snapshot" {
+    provide { WindowsMemory } {
+        let reading = read_memory()
+        assert reading is .Snapshot(m) && m.total > 0 && m.used + m.available == m.total
+        assert reading is .Snapshot(v) && v.virtual_total > 0 && v.virtual_available <= v.virtual_total
+    }
+}
