@@ -1,8 +1,8 @@
 # SysMon for Windows
 
-**Phase 3D · Historical metric recording**
+**Phase 3E · Resource usage alerts**
 
-SysMon shows overall and per-logical-processor CPU usage, memory, GPU load and memory, available GPU temperatures, disks, network traffic and the five busiest Windows processes. It refreshes once per second by default. Use `--sort memory` to find the largest working sets. Enable [local SQLite history](#historical-metric-recording) to review earlier intervals. The program uses Blood and Windows APIs directly, with no external packages or native shims.
+SysMon shows overall and per-logical-processor CPU usage, memory, GPU load and memory, available GPU temperatures, disks, network traffic and the five busiest Windows processes. It refreshes once per second by default. Use `--sort memory` to find the largest working sets. Use [resource alerts](#resource-usage-alerts) to flag sustained high usage. Enable [local SQLite history](#historical-metric-recording) to review earlier intervals. The program uses Blood and Windows APIs directly, with no external packages or native shims.
 
 ## Run the monitor
 
@@ -38,6 +38,8 @@ This illustrative example uses `--cores all --interval-ms 250 --top 2` on a four
 | `-n`, `--count` | Stop after a positive number of intervals. Omit for continuous monitoring. The baseline is excluded. Missing intervals count toward the limit. |
 | `--cores` | `auto` (default) fits the grid to the terminal and shows the busiest logical processor if space is tight. `all` shows every logical processor, scrolling if necessary. `off` skips the logical processor query. |
 | `--gpu` | `on` (default) includes [GPU monitoring](#gpu-monitoring). `off` skips the adapter and performance queries. |
+| `--alerts` | Enable the CPU, RAM, disk and GPU [alert preset](#resource-usage-alerts). Omit all alert options for silent monitoring. |
+| `--alert-samples N` | Consecutive samples required to raise or clear an alert. Positive integer, default 3. Requires a preset or threshold. |
 | `--history FILE` | Append completed samples to a dedicated local SQLite file. Omit to leave recording off. |
 | `--history-limit N` | Keep the newest 1 to 1,000,000 samples across runs. Default 3,600. Requires `--history`. |
 | `--history-last N` | Print the newest 1 to 1,000,000 available samples as JSON lines and exit. Requires `--history` and excludes `--history-limit`. |
@@ -67,7 +69,7 @@ Use PowerShell 7 beside [package.blood](package.blood). If a terminal predates t
 $env:Path = "$env:LOCALAPPDATA\Programs\Blood-0.0.26\bin;$env:ProgramFiles\LLVM\bin;$env:Path"
 ```
 
-The following commands stop on the first failed build step. Expect 107 tests per suite, 1,024 generated cases each for overall CPU, logical CPU, GPU, RAM, disk, network, process and history properties, a successful check and three combined readings. Lint exits successfully with one advisory about the size of the native network row. The network section explains why.
+The following commands stop on the first failed build step. Expect 122 tests per suite, 1,024 generated cases each for overall CPU, logical CPU, GPU, RAM, disk, network, process, history and alert properties, a successful check and three combined readings. Lint exits successfully with one advisory about the size of the native network row. The network section explains why.
 
 ```powershell
 New-Item -ItemType Directory -Force -Path .\build | Out-Null
@@ -77,6 +79,7 @@ blood test &&
     blood test --engine vm --seeds 1024 -k 'percentage is bounded' &&
     blood test --engine vm --seeds 1024 -k 'network rates are nonnegative' &&
     blood test --engine vm --seeds 1024 -k 'history process retention' &&
+    blood test --engine vm --seeds 1024 -k 'alert transitions require' &&
     blood check &&
     blood lint &&
     blood build sysmon.main --target x86_64-pc-windows-msvc -o .\build\SysMon.exe &&
@@ -84,6 +87,80 @@ blood test &&
 ```
 
 For a quick iteration, run `blood test` and `blood run -- --interval-ms 250 --count 6`. Use `blood test --list` to see the individual tests.
+
+## Resource usage alerts
+
+**Alerts are opt-in.** Run the preset to watch overall CPU, physical RAM and each drive at 90% usage, plus each enabled GPU at 95% utilization. An explicit threshold overrides its preset. Without `--alerts`, only the rules you name run.
+
+```powershell
+.\build\SysMon.exe --alerts
+.\build\SysMon.exe --alerts --alert-memory 85 --alert-samples 5
+.\build\SysMon.exe --alert-cpu 80 --alert-disk 90 --alert-gpu-temp 82
+```
+
+| Threshold option | Measurement | Accepted integer |
+| --- | --- | --- |
+| `--alert-cpu` | Overall CPU utilization | 1–100% |
+| `--alert-core` | Each logical processor, even when the console shows only the busiest one | 1–100% |
+| `--alert-memory` | Physical RAM in use | 1–100% |
+| `--alert-disk` | Space used on each local drive | 1–100% |
+| `--alert-gpu` | Each GPU's busiest engine | 1–100% |
+| `--alert-gpu-temp` | Each available GPU temperature sensor | 1–200°C |
+| `--alert-download`, `--alert-upload` | Each network interface and direction separately | Positive MiB/s |
+| `--alert-process-cpu`, `--alert-process-memory` | Each identifiable process's CPU share or working set as a share of physical RAM | 1–100% |
+
+The thresholds are configurable starting points. Set temperature limits according to the hardware you monitor. The preset skips disabled GPUs. A rule that explicitly needs a disabled collector is a usage error. Process rules require a positive `--top` and check every eligible process **before** sorting results are truncated for display or storage. An alert can therefore include a PID and executable name outside the saved top rows. SysMon skips processes without a creation time because Windows can reuse a PID.
+
+### When an alert fires
+
+The default is **three consecutive samples**. Set `--alert-samples 1` for an immediate response. The initial measuring frame does not count. At a refresh interval of 250 ms, three observations usually take about 750 ms from startup. A slow device can lengthen that interval. Decisions use full precision even when a displayed percentage rounds to the threshold.
+
+For a CPU limit of 90% and two required samples, the sequence below triggers one warning and one recovery.
+
+| CPU samples | What happens |
+| --- | --- |
+| 92%, 83% | The brief spike ends before the alert can fire. |
+| 90%, 94% | The second reading at or above 90% produces `ALERT`. |
+| 96%, 86% | The alert stays `ACTIVE`. One lower reading starts the recovery count. |
+| 78% | The second consecutive reading below 90% produces `RECOVERED`. |
+
+Missing data breaks a pending streak. An active target that loses its reading produces one `UNAVAILABLE` notice. A temporary collection failure preserves the active state until a fresh measurement arrives. An absent device or process in a successful enumeration is retired. A new identity starts with an empty streak. Alert state resets when SysMon exits.
+
+### See changes and record them
+
+The live console title shows the number of enabled rules. The display gives changes priority and rotates ongoing alerts through two rows on short terminals or four on taller ones. The overflow count shows how many other rows exist. For a complete event stream, pipe stdout. SysMon keeps the usual one sample per line on stdout and sends UTC-stamped changes to stderr. It suppresses repeated `ACTIVE` lines there. Alerts do not change the monitor's exit code.
+
+For a quick check without generating CPU load, use a deliberately low RAM threshold. If RAM usage stays at or above 1%, expect one `ALERT` on the second interval.
+
+```powershell
+.\build\SysMon.exe --alert-memory 1 --alert-samples 2 -i 250 -n 4 | Out-Null
+```
+
+With `--history`, every reported alert is saved with its sample, including ongoing activity and changes that did not fit on screen. Read the stored transitions in PowerShell 7 with the following commands.
+
+```powershell
+$db = Join-Path $env:LOCALAPPDATA 'SysMon-alert-demo.db'
+.\build\SysMon.exe --history $db --alert-memory 1 --alert-samples 2 --count 4
+.\build\SysMon.exe --history $db --history-last 4 |
+    ForEach-Object { $_ | ConvertFrom-Json } |
+    ForEach-Object {
+        $stamp = $_.recorded_utc
+        foreach ($event in $_.alerts) {
+            if ($event.status -ne 'Active') {
+                $event | Select-Object @{Name='UTC'; Expression={$stamp}}, status, target, value, threshold
+            }
+        }
+    }
+```
+
+The optional `alerts` array contains the metric and resource key, target label, status, measured value, threshold and required sample count. Status values are `Raised`, `Active`, `Recovered` and `Unavailable`. Old samples and quiet intervals omit the array. Replay prints what was recorded without evaluating rules again. Leave alert flags off when using `--history-last`. Notifications stay local to the console and optional history.
+
+### Blood concepts in the alert engine
+
+- **Borrowed samples.** `evaluate_alerts` reads the same `SystemSample` the console and recorder use. It borrows the monitor with `mut` to advance streaks. No second collection, background thread or Windows call is needed.
+- **Typed keys and bounded state.** `@derive(Eq, Hash)` lets a `Map` distinguish independent rules and targets. The key uses a logical CPU index, drive letter, interface LUID, GPU LUID plus physical index, or PID plus creation time. `move` transfers the next map into the monitor. Only pending and active targets need state.
+- **Options, enums and errors.** `Option<f64>` distinguishes a missing reading from zero. `AlertStatus` makes each outcome explicit. `fails { AlertUsage }` reports incompatible options before starting a collector or opening history.
+- **Closures and serialization.** The label closure runs only when there is a row to show. This avoids building hundreds of process labels during quiet intervals. `@derive(std.Json)` stores the alert records. A default empty vector and `@std.Json(omit_empty)` preserve the version 1 history format.
 
 ## Historical metric recording
 
@@ -122,6 +199,7 @@ Use `--history-limit` to set the **total row limit across sessions**. The defaul
 | `network` | Interface LUID, name, cumulative byte counts and rates in bytes per second. |
 | `gpus` | Adapter identity, memory limits and usage in bytes, busiest engine percentage and available temperature in °C. |
 | `process_count`, `process_sort`, `processes` | Count before truncation, sorting criterion and at most `--top` ranked process records. A small terminal does not reduce this limit. |
+| `alerts` | Optional list of [alert states and transitions](#resource-usage-alerts) for this interval. |
 | `issues` | Collector errors or other reasons a sample could not be measured. A failed volume also has its own `error` field. |
 
 The `*_at_ns` fields record the end of the corresponding collection step on a monotonic clock. Disks and process times carry individual measurement timestamps. Use these values for differences within a run and UTC for calendar time. Unavailable measurements are JSON `null`. A disabled collector has null data and no failure entry. An empty list means the collector ran and found no entries. Measured zeros remain numeric. Preserve 64-bit integers when importing raw counters.
@@ -331,6 +409,9 @@ All files share `namespace sysmon`. Sibling `*_tests.blood` files are omitted fr
 | [src/platform/windows/gpu_counters.blood](src/platform/windows/gpu_counters.blood) | Query Windows GPU engine and memory counters and parse instance names. | [Queries, IDs and malformed names](src/platform/windows/gpu_counters_tests.blood) |
 | [src/core/gpu.blood](src/core/gpu.blood) | Match engine snapshots, group by processor and engine, and pair memory readings. | [Load properties, concurrency and errors](src/core/gpu_tests.blood) |
 | [src/ui/gpu.blood](src/ui/gpu.blood) | Render live and piped GPU readings. | [Labels, missing values and compact frames](src/ui/gpu_tests.blood) |
+| [src/alert_options.blood](src/alert_options.blood) | Apply the preset, override thresholds and validate collector dependencies. | [CLI validation and SQLite replay](src/alert_options_tests.blood) |
+| [src/core/alerts.blood](src/core/alerts.blood) | Evaluate each rule against its resource and maintain consecutive sample counts. | [Thresholds, recovery, identity and generated sequences](src/core/alerts_tests.blood) |
+| [src/ui/alerts.blood](src/ui/alerts.blood) | Display active conditions and report changes to stderr in plain mode. | [Console width, rotation, stale rows and notification counts](src/ui/alerts_tests.blood) |
 | [src/core/history.blood](src/core/history.blood) | Convert one frame to a timestamped, serializable record and limit saved process ranks. | [Round trips, partial samples and generation](src/core/history_tests.blood) |
 | [src/platform/windows/sqlite_windows.blood](src/platform/windows/sqlite_windows.blood) | Bind Windows SQLite calls and copy text before the current row expires. | [Database tests](src/storage/history_store_tests.blood) |
 | [src/storage/history_store.blood](src/storage/history_store.blood) | Own the database, insert and prune atomically, and stream the most recent samples. | [Reopening, rollback and read-only access](src/storage/history_store_tests.blood) |
@@ -350,6 +431,12 @@ All files share `namespace sysmon`. Sibling `*_tests.blood` files are omitted fr
 **Testing.** `std.Tape` generates counter components and byte counts. Properties check GPU load under changing timer offsets, CPU bounds and reconstructed busy time, RAM and disk bounds, quota handling and exact conservation of bytes. The network property verifies nonnegative rates and checks that doubling the elapsed time halves both rates for the same counter deltas. `Clock.Test` simulates refresh intervals and separate acquisition times. `Stdio.Capture` checks the terminal and plain-text formats, including partial failures. Run `blood guide testing`, `blood guide effects` and `blood guide ffi` for the pinned compiler's rules.
 
 ## Live validation
+
+### Resource alert checks
+
+On Windows 11 x64, SysMon recorded 40 intervals with all ten rules enabled. An independent calculation compared 1,800 per-resource decisions with the CPU, logical processor, memory, disk, GPU and network measurements stored in SQLite. The comparisons matched. Across all rules, 31 raises, 13 recoveries and one unavailable reading produced 45 timestamped notifications. The 669 ongoing alert rows stayed out of stderr. All 40 samples replayed exactly. These counts describe one workload.
+
+The generated alert test checks 1,024 sequences of 64 readings with different thresholds, required streak lengths and gaps. Deterministic tests cover PID reuse, reordered GPUs, simultaneous devices, network units, display limits and replay of older samples.
 
 ### History checks
 
@@ -472,7 +559,7 @@ llvm-readobj --file-headers --coff-imports .\build\SysMon.exe |
     Select-String 'Machine:|Subsystem:|KERNEL32.dll|GetSystemTimes|GlobalMemoryStatusEx|GetLastError|GetActiveProcessorGroupCount|GetConsoleMode|GetStdHandle|GetLogicalDrives|GetDiskFreeSpaceExW|GetDriveTypeW|GetVolumeInformationW|ThreadErrorMode|IPHLPAPI.dll|GetIfTable2|FreeMibTable|CreateToolhelp32Snapshot|Process32FirstW|Process32NextW|OpenProcess|GetProcessTimes|K32GetProcessMemoryInfo|GetExitCodeProcess|GetActiveProcessorCount|CloseHandle|GetConsoleScreenBufferInfo|GetModuleHandleW|GetProcAddress|D3DKMT|LocalAlloc|LocalFree|Pdh|sqlite3'
 ```
 
-The verified executable reports AMD64 and the Windows console subsystem. The imports include the runtime lookup functions. The native processor query is resolved at startup when enabled. This build covers overall CPU, logical processors, memory, GPUs, disk capacity, network traffic and processes. SQLite recording is optional. Resource alerts and the graphical dashboard remain for later phases.
+The verified executable reports AMD64 and the Windows console subsystem. The imports include the runtime lookup functions. The native processor query is resolved at startup when enabled. This build covers overall CPU, logical processors, memory, GPUs, disk capacity, network traffic and processes. SQLite history and resource alerts are optional. The graphical dashboard remains for a later phase.
 
 ## Requirements
 

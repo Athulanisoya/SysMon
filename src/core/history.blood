@@ -35,6 +35,8 @@ priv struct HistorySample {
     process_sort: Option<ProcessSort> = .None
     processes: Option<Vec<ProcessReading>> = .None
     issues: Map<str, str>
+    @std.Json(omit_empty)
+    alerts: Vec<ResourceAlert> = []
 }
 
 priv fn history_disk(move volume: DiskVolume) -> HistoryDisk {
@@ -57,7 +59,7 @@ priv fn history_sample(move sample: SystemSample, move utc: str, interval_ms: u6
         elapsed_ns: if sample.cpu_at_ns > previous_ns { .Some(sample.cpu_at_ns - previous_ns) } else { .None },
         cpu_at_ns: sample.cpu_at_ns, cores_at_ns: sample.cores_at_ns, memory_at_ns: sample.memory_at_ns,
         network_at_ns: sample.network_at_ns, gpu_at_ns: sample.gpu_at_ns, processes_at_ns: sample.processes_at_ns,
-        issues: Map.new(),
+        issues: Map.new(), alerts: move sample.alerts,
     }
     match sample.cpu {
         .Percent(value) => { row.cpu_percent = .Some(value) },

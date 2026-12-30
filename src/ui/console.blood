@@ -77,16 +77,18 @@ priv struct Screen {
     all_cores: bool = false
     height: u64 = 0
     previous_rows: u64 = 0
+    alert_offset: u64 = 0
 }
 
 priv fn write_frame(move cpu: str, memory: MemoryReading, disks: Result<Vec<DiskVolume>, u32>,
     network: Result<Vec<NetworkReading>, u32>, processes: ProcessReport, cores: CoreReport, gpu: GpuReport,
-    screen: Screen)
+    alerts: [ResourceAlert], screen: Screen)
     -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let live = screen.live
     let previous_rows = screen.previous_rows
     let (ram, address) = memory_lines(memory, live)
     let system: Vec<str> = []
+    if live { append_alerts(mut system, alerts, screen) }
     system.push(move ram)
     system.push(move address)
     append_gpus(mut system, gpu, live)

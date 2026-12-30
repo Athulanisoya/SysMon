@@ -1,0 +1,192 @@
+namespace sysmon
+
+@derive(Copy, Eq, Hash, std.Json)
+priv enum AlertMetric {
+    Cpu, Core, Memory, Disk, Gpu, GpuTemp, Download, Upload, ProcessCpu, ProcessMemory
+}
+
+// System metrics have zero IDs. Device keys use the Windows identity, never
+// a display name or the position of an adapter in the current snapshot.
+@derive(Copy, Eq, Hash, std.Json)
+priv struct AlertKey {
+    metric: AlertMetric
+    id: u64 = 0
+    instance: u64 = 0
+}
+
+@derive(Copy, Eq, std.Json)
+priv enum AlertStatus { Raised, Active, Recovered, Unavailable }
+
+@derive(std.Json)
+priv struct ResourceAlert {
+    key: AlertKey
+    target: str
+    status: AlertStatus
+    value: Option<f64>
+    threshold: u64
+    samples: u64
+}
+
+priv struct AlertState {
+    target: str
+    streak: u64 = 0
+    active: bool = false
+    missing: bool = false
+}
+
+priv struct AlertMonitor {
+    limits: Map<AlertMetric, u64>
+    samples: u64
+    previous: Map<AlertKey, AlertState>
+}
+
+priv struct AlertFrame {
+    next: Map<AlertKey, AlertState>
+    rows: Vec<ResourceAlert>
+}
+
+priv fn alert_monitor(samples: u64) -> AlertMonitor {
+    AlertMonitor { limits: Map.new(), samples, previous: Map.new() }
+}
+
+// The streak counts consecutive observations on the opposite side of the
+// threshold. A missing observation breaks either streak without clearing an
+// active alert. The caller only retains state for resources still present.
+priv fn alert_step(mut state: AlertState, value: Option<f64>, limit: u64, samples: u64) -> Option<AlertStatus> {
+    let .Some(number) = value else {
+        state.streak = 0
+        if !state.active || state.missing { return .None }
+        state.missing = true
+        return .Some(.Unavailable)
+    }
+    state.missing = false
+    let high = number >= limit.to_f64()
+    if high == state.active {
+        state.streak = 0
+    } else {
+        state.streak += 1
+        if state.streak == samples {
+            state.streak = 0
+            state.active = high
+            return .Some(if high { .Raised } else { .Recovered })
+        }
+    }
+    if state.active { return .Some(.Active) }
+    .None
+}
+
+priv fn check_resource(mut monitor: AlertMonitor, mut frame: AlertFrame, key: AlertKey,
+    reading: Option<f64>, label: || -> str) {
+    let .Some(limit) = monitor.limits.get_cloned(key.metric) else { return }
+    let value = reading
+    if value is .Some(v) && (!std.f64.is_finite(v) || v < 0.0) { value = .None }
+    let previous = monitor.previous.remove(key)
+    if previous.is_none() && (value ?? 0.0) < limit.to_f64() { return }
+    let state = previous ?? AlertState { target: "" }
+    if alert_step(mut state, value, limit, monitor.samples) is .Some(status) {
+        // Most processes never alert. Only format a label when emitting a row.
+        state.target = label()
+        frame.rows.push(ResourceAlert { key, target: state.target.clone(), status, value, threshold: limit, samples: monitor.samples })
+    }
+    if state.active || state.streak > 0 { frame.next.insert(key, move state) }
+}
+
+// An unsuccessful table query cannot establish that a device disappeared.
+// A successful snapshot omitting the key retires it, including a reused PID.
+priv fn table_failed(metric: AlertMetric, sample: SystemSample) -> bool {
+    match metric {
+        .Core => sample.cores is .Failed(_),
+        .Disk => sample.disks is .Err(_),
+        .Gpu | .GpuTemp => sample.gpu is .Failed(_),
+        .Download | .Upload => sample.network is .Err(_),
+        .ProcessCpu | .ProcessMemory => sample.processes is .Failed(_),
+        _ => false,
+    }
+}
+
+priv fn check_devices(mut monitor: AlertMonitor, mut frame: AlertFrame, sample: SystemSample) {
+    if monitor.limits.contains(.Core) && sample.cores is .Values(values) {
+        for i in 0..values.len() {
+            check_resource(mut monitor, mut frame, AlertKey { metric: .Core, id: i }, values[i]) { "LP $i" }
+        }
+    }
+    if monitor.limits.contains(.Disk) && sample.disks is .Ok(volumes) {
+        for volume in volumes {
+            if volume.drive.is_empty() { continue }
+            let key = AlertKey { metric: .Disk, id: volume.drive.byte(0).to_u64() }
+            let used: Option<f64> = if volume.reading is .Capacity(s) { .Some(s.percent) } else { .None }
+            check_resource(mut monitor, mut frame, key, used) { "Disk ${volume.drive}" }
+        }
+    }
+    if (monitor.limits.contains(.Gpu) || monitor.limits.contains(.GpuTemp)) && sample.gpu is .Ready { rows, .. } {
+        for i in 0..rows.len() {
+            let gpu = rows[i]
+            let id = gpu.adapter.id
+            let key = AlertKey { metric: .Gpu, id: id.luid, instance: id.physical.to_u64() }
+            check_resource(mut monitor, mut frame, key, gpu.percent) { "GPU $i ${gpu.adapter.name}" }
+            key.metric = .GpuTemp
+            check_resource(mut monitor, mut frame, key, gpu.adapter.temperature) { "GPU $i temp ${gpu.adapter.name}" }
+        }
+    }
+    if (monitor.limits.contains(.Download) || monitor.limits.contains(.Upload)) && sample.network is .Ok(links) {
+        for link in links {
+            let key = AlertKey { metric: .Download, id: link.luid }
+            let down: Option<f64> = .None
+            let up: Option<f64> = .None
+            if link.rates is .Some(rates) {
+                down = .Some(rates.download / 1_048_576.0)
+                up = .Some(rates.upload / 1_048_576.0)
+            }
+            check_resource(mut monitor, mut frame, key, down) { "Download ${link.name}" }
+            key.metric = .Upload
+            check_resource(mut monitor, mut frame, key, up) { "Upload ${link.name}" }
+        }
+    }
+}
+
+priv fn check_processes(mut monitor: AlertMonitor, mut frame: AlertFrame, report: ProcessReport) {
+    if !monitor.limits.contains(.ProcessCpu) && !monitor.limits.contains(.ProcessMemory) { return }
+    if report is .Ready { rows, .. } {
+        for row in rows {
+            let .Some(times) = row.info.times else { continue }
+            if row.info.status == .Exited { continue }
+            let pid = row.info.pid
+            let key = AlertKey { metric: .ProcessCpu, id: pid.to_u64(), instance: times.created }
+            if monitor.limits.contains(.ProcessCpu) {
+                check_resource(mut monitor, mut frame, key, row.cpu) { "CPU PID $pid ${row.info.name}" }
+            }
+            key.metric = .ProcessMemory
+            if monitor.limits.contains(.ProcessMemory) {
+                check_resource(mut monitor, mut frame, key, row.ram) { "RAM PID $pid ${row.info.name}" }
+            }
+        }
+    }
+}
+
+priv fn evaluate_alerts(mut monitor: AlertMonitor, sample: SystemSample) -> Vec<ResourceAlert> {
+    if monitor.limits.is_empty() { return [] }
+    let frame = AlertFrame { next: Map.new(), rows: [] }
+    let cpu: Option<f64> = if sample.cpu is .Percent(p) { .Some(p) } else { .None }
+    let ram: Option<f64> = if sample.memory is .Snapshot(m) { .Some(m.percent) } else { .None }
+    check_resource(mut monitor, mut frame, AlertKey { metric: .Cpu }, cpu) { "CPU" }
+    check_resource(mut monitor, mut frame, AlertKey { metric: .Memory }, ram) { "RAM" }
+    check_devices(mut monitor, mut frame, sample)
+    check_processes(mut monitor, mut frame, sample.processes)
+
+    // Keys left in the old map were absent from this frame.
+    for key in monitor.previous.keys_view() {
+        let .Some(state) = monitor.previous.get_view(key) else { continue }
+        if !state.active { continue }
+        if !state.missing {
+            frame.rows.push(ResourceAlert {
+                key, target: state.target.clone(), status: .Unavailable, value: .None,
+                threshold: monitor.limits.get_cloned(key.metric) ?? 0, samples: monitor.samples,
+            })
+        }
+        if table_failed(key.metric, sample) {
+            frame.next.insert(key, AlertState { target: state.target.clone(), active: true, missing: true })
+        }
+    }
+    monitor.previous = move frame.next
+    move frame.rows
+}

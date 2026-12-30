@@ -22,6 +22,30 @@ priv struct Options {
     history_limit: Option<u64>
     @cli.Command(long: "history-last", help: "Read the last N samples as JSON lines and exit (requires --history)")
     history_last: Option<u64>
+    @cli.Command(section: "Alerts", help: "Enable CPU, RAM and disk at 90% and GPU at 95%")
+    alerts: bool
+    @cli.Command(long: "alert-samples", section: "Alerts", value_name: "N", help: "Consecutive samples to raise or clear an alert (default 3)")
+    alert_samples: Option<u64>
+    @cli.Command(long: "alert-cpu", section: "Alerts", value_name: "PCT", help: "Overall CPU utilization (1 to 100%)")
+    alert_cpu: Option<u64>
+    @cli.Command(long: "alert-core", section: "Alerts", value_name: "PCT", help: "Each logical processor (1 to 100%)")
+    alert_core: Option<u64>
+    @cli.Command(long: "alert-memory", section: "Alerts", value_name: "PCT", help: "Physical RAM in use (1 to 100%)")
+    alert_memory: Option<u64>
+    @cli.Command(long: "alert-disk", section: "Alerts", value_name: "PCT", help: "Capacity used on each drive (1 to 100%)")
+    alert_disk: Option<u64>
+    @cli.Command(long: "alert-gpu", section: "Alerts", value_name: "PCT", help: "Busiest engine on each GPU (1 to 100%)")
+    alert_gpu: Option<u64>
+    @cli.Command(long: "alert-gpu-temp", section: "Alerts", value_name: "C", help: "GPU temperature in degrees Celsius (1 to 200)")
+    alert_gpu_temp: Option<u64>
+    @cli.Command(long: "alert-download", section: "Alerts", value_name: "MIBPS", help: "Download rate per interface in MiB/s")
+    alert_download: Option<u64>
+    @cli.Command(long: "alert-upload", section: "Alerts", value_name: "MIBPS", help: "Upload rate per interface in MiB/s")
+    alert_upload: Option<u64>
+    @cli.Command(long: "alert-process-cpu", section: "Alerts", value_name: "PCT", help: "Individual process CPU share (1 to 100%)")
+    alert_process_cpu: Option<u64>
+    @cli.Command(long: "alert-process-memory", section: "Alerts", value_name: "PCT", help: "Individual process RAM share (1 to 100%)")
+    alert_process_memory: Option<u64>
 }
 
 priv fn valid_history_options(options: Options) -> bool {
@@ -34,7 +58,7 @@ priv fn valid_history_options(options: Options) -> bool {
     count > 0 && count <= MAX_HISTORY_LIMIT
 }
 
-priv fn monitor(options: Options, sort: ProcessSort)
+priv fn monitor(options: Options, sort: ProcessSort, move alarms: AlertMonitor)
     needs { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses,
         WindowsGpu, WindowsGpuCounters, WindowsConsole, WindowsSqlite, std.Unsafe, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, HistoryError } {
@@ -76,25 +100,36 @@ priv fn monitor(options: Options, sort: ProcessSort)
             "REC SQLite ${options.history_limit ?? DEFAULT_HISTORY_LIMIT}"
         } else { "CPU window $HISTORY_SIZE" }
         let pid = std.os.current_pid()
-        std.sys.Stdio.write_out("SysMon  |  PID $pid  |  ${options.interval_ms} ms  |  $mode  |  Ctrl+C to stop\n")?
+        if alarms.limits.is_empty() {
+            std.sys.Stdio.write_out("SysMon  |  PID $pid  |  ${options.interval_ms} ms  |  $mode  |  Ctrl+C to stop\n")?
+        } else {
+            std.sys.Stdio.write_out("SysMon | PID $pid | ${options.interval_ms} ms | $mode | Alerts ${alarms.limits.len()} | Ctrl+C\n")?
+        }
         if redraw {
             screen.height = console_height()
             screen.previous_rows = write_frame("CPU  Measuring first interval...", first_memory, read_disks(),
-                initial, first_report, initial_cores, first_gpu, screen)?
+                initial, first_report, initial_cores, first_gpu, [], screen)?
         } else {
             std.sys.Stdio.write_out("CPU  Measuring first interval...\n")?
         }
     }
-    for _ in 0..limit {
+    for index in 0..limit {
         wait_for_sample(measured_at, interval_ns)
         let sample = sample_system(mut sampler, mut logical, mut baseline, mut graphics, mut processes)
-        let utc = if writer.is_some() { std.time.format_rfc3339(std.sys.Clock.wall()) } else { "" }
+        sample.alerts = evaluate_alerts(mut alarms, sample)
+        let utc = if writer.is_some() || (!redraw && !sample.alerts.is_empty()) {
+            std.time.format_rfc3339(std.sys.Clock.wall())
+        } else { "" }
+        if !redraw { report_alerts(sample.alerts, utc) }
         let previous_ns = measured_at
         measured_at = sample.cpu_at_ns
         let cpu = cpu_line(sample.cpu, cpu_stats(sampler.history), redraw)
-        if redraw { screen.height = console_height() }
+        if redraw {
+            screen.height = console_height()
+            screen.alert_offset = index
+        }
         screen.previous_rows = write_frame(move cpu, sample.memory, sample.disks, sample.network,
-            sample.processes, sample.cores, sample.gpu, screen)?
+            sample.processes, sample.cores, sample.gpu, sample.alerts, screen)?
         if writer is .Some(store) {
             let row = history_sample(move sample, move utc, options.interval_ms, previous_ns)
             save_history(store, row)?
@@ -133,14 +168,19 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
             std.sys.Stdio.eprintln("Use --history FILE with at most one of --history-limit N or --history-last N (1 to 1000000)")
             return 2
         }
+        let alarms = configure_alerts(options)?
         provide { std.Unsafe } {
             provide { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork,
                 WindowsProcesses, WindowsGpu, WindowsGpuCounters, WindowsConsole, WindowsSqlite } {
-                monitor(options, sort)?
+                monitor(options, sort, move alarms)?
             }
         }
         0
     } catch {
+        AlertUsage { message } => {
+            std.sys.Stdio.eprintln(message)
+            2
+        },
         HistoryError { operation, code } => {
             let suffix = if code != 0 { " (SQLite code $code)" } else { "" }
             let reason = match code {

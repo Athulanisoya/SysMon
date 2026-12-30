@@ -1,0 +1,51 @@
+namespace sysmon
+
+priv struct AlertUsage {
+    message: str
+}
+
+priv fn configure_alerts(options: Options) -> AlertMonitor fails { AlertUsage } {
+    let monitor = alert_monitor(options.alert_samples ?? 3)
+    if monitor.samples == 0 { fail AlertUsage { message: "--alert-samples must be positive" } }
+    if options.alerts {
+        monitor.limits.insert(.Cpu, 90)
+        monitor.limits.insert(.Memory, 90)
+        monitor.limits.insert(.Disk, 90)
+        if options.gpu == "on" { monitor.limits.insert(.Gpu, 95) }
+    }
+    let rules: [(str, AlertMetric, Option<u64>, u64); 10] = [
+        ("--alert-cpu", .Cpu, options.alert_cpu, 100),
+        ("--alert-core", .Core, options.alert_core, 100),
+        ("--alert-memory", .Memory, options.alert_memory, 100),
+        ("--alert-disk", .Disk, options.alert_disk, 100),
+        ("--alert-gpu", .Gpu, options.alert_gpu, 100),
+        ("--alert-gpu-temp", .GpuTemp, options.alert_gpu_temp, 200),
+        ("--alert-download", .Download, options.alert_download, std.u64.MAX),
+        ("--alert-upload", .Upload, options.alert_upload, std.u64.MAX),
+        ("--alert-process-cpu", .ProcessCpu, options.alert_process_cpu, 100),
+        ("--alert-process-memory", .ProcessMemory, options.alert_process_memory, 100),
+    ]
+    for rule in rules {
+        let (flag, metric, value, high) = rule
+        let .Some(n) = value else { continue }
+        if n == 0 || n > high {
+            if high == std.u64.MAX { fail AlertUsage { message: "$flag must be positive" } }
+            fail AlertUsage { message: "$flag must be between 1 and $high" }
+        }
+        if metric == .Core && options.cores == "off" { fail AlertUsage { message: "$flag requires --cores auto or all" } }
+        if (metric == .Gpu || metric == .GpuTemp) && options.gpu == "off" {
+            fail AlertUsage { message: "$flag requires --gpu on" }
+        }
+        if (metric == .ProcessCpu || metric == .ProcessMemory) && options.top == 0 {
+            fail AlertUsage { message: "$flag requires a positive --top" }
+        }
+        monitor.limits.insert(metric, n)
+    }
+    if options.alert_samples.is_some() && monitor.limits.is_empty() {
+        fail AlertUsage { message: "--alert-samples requires --alerts or an alert threshold" }
+    }
+    if options.history_last.is_some() && !monitor.limits.is_empty() {
+        fail AlertUsage { message: "Use alert options during recording. --history-last only replays saved samples." }
+    }
+    monitor
+}

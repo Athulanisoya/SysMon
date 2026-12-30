@@ -39,7 +39,7 @@ test "logical CPU failures keep the system and process measurements visible" {
     provide { std.sys.Stdio.Capture } {
         let processes = ProcessReport.Ready { rows: [example_process(7)], top: 1, sort: .Cpu }
         let _ = write_frame("CPU  25.0%", memory_reading(8, 4, 16, 10), .Ok([test_volume()]),
-            .Ok([test_network_reading()]), processes, .Failed(.QueryFailed(-1)), .Disabled, Screen { live: false })?
+            .Ok([test_network_reading()]), processes, .Failed(.QueryFailed(-1)), .Disabled, [], Screen { live: false })?
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.lines().len() == 1 && out.contains("CPU  25.0%  |  Logical CPUs  N/A    NTSTATUS -1")
         assert out.contains("RAM  50.0%") && out.contains("Disk C: Data") && out.contains("Network  ")
@@ -52,7 +52,7 @@ test "logical CPU all scrolls tall frames without dropping requested processes" 
         let processes = ProcessReport.Ready { rows: [example_process(7)], top: 1, sort: .Cpu }
         let cores = CoreReport.Values(Vec.filled<Option<f64>>(24, .Some(50.0)))
         let screen = Screen { live: true, height: 8, all_cores: true }
-        let count = write_frame("CPU", .Invalid, .Ok([]), .Ok([]), processes, cores, .Disabled, screen)?
+        let count = write_frame("CPU", .Invalid, .Ok([]), .Ok([]), processes, cores, .Disabled, [], screen)?
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert count == 0 && out.contains("23= 50.0%") && out.contains("Example.exe")
         assert !out.contains("[2K")

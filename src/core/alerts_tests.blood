@@ -1,0 +1,151 @@
+namespace sysmon
+
+test "alerts require consecutive samples in both directions and rearm after recovery" {
+    let s = AlertState { target: "CPU" }
+    assert alert_step(mut s, .Some(95.0), 90, 2).is_none()
+    assert alert_step(mut s, .Some(89.99), 90, 2).is_none()
+    assert alert_step(mut s, .Some(90.0), 90, 2).is_none()
+    assert alert_step(mut s, .Some(90.0), 90, 2) == .Some(.Raised)
+    assert alert_step(mut s, .Some(92.0), 90, 2) == .Some(.Active)
+    assert alert_step(mut s, .Some(89.0), 90, 2) == .Some(.Active)
+    assert alert_step(mut s, .Some(90.0), 90, 2) == .Some(.Active)
+    assert alert_step(mut s, .Some(75.0), 90, 2) == .Some(.Active)
+    assert alert_step(mut s, .Some(0.0), 90, 2) == .Some(.Recovered)
+    assert alert_step(mut s, .Some(0.0), 90, 2).is_none()
+    assert alert_step(mut s, .Some(91.0), 90, 2).is_none()
+    assert alert_step(mut s, .Some(99.0), 90, 2) == .Some(.Raised)
+}
+
+test "alerts reset pending streaks on gaps without false recovery or duplicate raises" {
+    let monitor = alert_monitor(2)
+    monitor.limits.insert(.Cpu, 90)
+    let frame = example_frame()
+    frame.cpu = .Percent(94.0)
+    assert evaluate_alerts(mut monitor, frame).is_empty()
+    frame.cpu = .NewBaseline
+    assert evaluate_alerts(mut monitor, frame).is_empty() && monitor.previous.is_empty()
+    frame.cpu = .Percent(95.0)
+    assert evaluate_alerts(mut monitor, frame).is_empty()
+    assert evaluate_alerts(mut monitor, frame)[0].status == .Raised
+    frame.cpu = .Percent(0.0)
+    assert evaluate_alerts(mut monitor, frame)[0].status == .Active
+    frame.cpu = .ReadFailed(5)
+    let gap = evaluate_alerts(mut monitor, frame)
+    assert gap.len() == 1 && gap[0].status == .Unavailable && gap[0].value.is_none()
+    frame.cpu = .InvalidInterval
+    assert evaluate_alerts(mut monitor, frame).is_empty()
+    frame.cpu = .Percent(91.0)
+    assert evaluate_alerts(mut monitor, frame)[0].status == .Active
+    frame.cpu = .Percent(0.0)
+    assert evaluate_alerts(mut monitor, frame)[0].status == .Active
+    assert evaluate_alerts(mut monitor, frame)[0].status == .Recovered
+    assert monitor.previous.is_empty()
+}
+
+test "alerts distinguish cores memory and drives and ignore missing readings" {
+    let monitor = alert_monitor(1)
+    monitor.limits.insert(.Memory, 50)
+    monitor.limits.insert(.Core, 80)
+    monitor.limits.insert(.Disk, 25)
+    let frame = example_frame()
+    frame.cores = .Values([.Some(80.0), .None, .Some(79.99), .Some(std.f64.NAN)])
+    let missing = test_volume()
+    missing.drive = "D:"
+    missing.reading = .ReadFailed(5)
+    frame.disks = .Ok([move missing, test_volume()])
+    let rows = evaluate_alerts(mut monitor, frame)
+    assert rows.len() == 3
+    assert rows[0].key.metric == .Memory && rows[0].value == .Some(50.0)
+    assert rows[1].key.metric == .Core && rows[1].key.id == 0
+    assert rows[2].target == "Disk C:" && rows[2].value == .Some(25.0)
+    frame.disks = .Err(5)
+    let failed = evaluate_alerts(mut monitor, frame)
+    assert failed[2].status == .Unavailable && monitor.previous.len() == 3
+    frame.disks = .Ok([test_volume()])
+    assert evaluate_alerts(mut monitor, frame)[2].status == .Active
+    frame.disks = .Ok([])
+    assert evaluate_alerts(mut monitor, frame)[2].status == .Unavailable && monitor.previous.len() == 2
+    assert evaluate_alerts(mut monitor, frame).len() == 2
+}
+
+test "alerts track each GPU by LUID and physical index across reorder and absent temperatures" {
+    let monitor = alert_monitor(2)
+    monitor.limits.insert(.Gpu, 25)
+    monitor.limits.insert(.GpuTemp, 50)
+    let frame = example_frame()
+    assert evaluate_alerts(mut monitor, frame).is_empty()
+    let other = example_gpu_reading()
+    other.adapter.id.physical = 2
+    other.adapter.temperature = .None
+    frame.gpu = .Ready { rows: [move other, example_gpu_reading()], counter_error: .None }
+    let raised = evaluate_alerts(mut monitor, frame)
+    assert raised.len() == 2 && raised[0].key.instance == 1 && raised[0].target.starts_with("GPU 1 ")
+    assert raised[1].key.metric == .GpuTemp && raised[1].value == .Some(51.5)
+    let both = evaluate_alerts(mut monitor, frame)
+    assert both.len() == 3 && both[0].key.instance == 2 && both[0].status == .Raised
+    assert both[1].status == .Active && both[2].status == .Active
+}
+
+test "alerts compare upload and download independently per interface in binary MiB per second" {
+    let monitor = alert_monitor(1)
+    monitor.limits.insert(.Download, 2)
+    monitor.limits.insert(.Upload, 1)
+    let a = test_network_reading()
+    let b = test_network_reading()
+    b.luid = 2
+    a.rates = .Some(TransferRates { download: 2_097_152.0, upload: 1_048_575.0 })
+    b.rates = .Some(TransferRates { download: 2_097_151.0, upload: 1_572_864.0 })
+    let frame = example_frame()
+    frame.network = .Ok([move a, move b])
+    let rows = evaluate_alerts(mut monitor, frame)
+    assert rows.len() == 2
+    assert rows[0].key.metric == .Download && rows[0].key.id == 1 && rows[0].value == .Some(2.0)
+    assert rows[1].key.metric == .Upload && rows[1].key.id == 2 && rows[1].value == .Some(1.5)
+}
+
+test "alerts check processes outside the visible ranks and never carry a streak across PID reuse" {
+    let monitor = alert_monitor(2)
+    monitor.limits.insert(.ProcessCpu, 12)
+    monitor.limits.insert(.ProcessMemory, 1)
+    let frame = example_frame()
+    let created_times: [u64; 3] = [100, 200, 200]
+    for i in 0..created_times.len() {
+        let created = created_times[i]
+        let row = example_process(12)
+        row.info.times = .Some(ProcessTimes { created, kernel: 0, user: 0, at_ns: 10 })
+        frame.processes = .Ready { rows: [example_process(10), move row], top: 1, sort: .Cpu }
+        let result = evaluate_alerts(mut monitor, frame)
+        if i < 2 {
+            assert result.is_empty()
+        } else {
+            assert result.len() == 2 && result[0].status == .Raised && result[1].status == .Raised
+            assert result[0].key.id == 12 && result[0].key.instance == 200
+        }
+    }
+    let again = evaluate_alerts(mut monitor, frame)
+    assert again.len() == 2 && again[0].status == .Active && again[1].status == .Active
+    frame.processes = .Ready { rows: [], top: 1, sort: .Cpu }
+    assert evaluate_alerts(mut monitor, frame).len() == 2 && monitor.previous.is_empty()
+}
+
+test "alert transitions require a full uninterrupted run of qualifying values" (seed: u64, mut t: std.Tape) {
+    let threshold = t.uint_span(1, 100)
+    let required = t.uint_span(1, 6)
+    let state = AlertState { target: "CPU" }
+    let high: u64 = 0
+    let low: u64 = 0
+    let active = false
+    for _ in 0..64 {
+        let v = t.uint_span(0, 100)
+        let valid = t.uint_span(0, 9) != 0
+        let reading: Option<f64> = if valid { .Some(v.to_f64()) } else { .None }
+        high = if valid && v >= threshold { high + 1 } else { 0 }
+        low = if valid && v < threshold { low + 1 } else { 0 }
+        let event = alert_step(mut state, reading, threshold, required)
+        assert (event == .Some(.Raised)) == (!active && high == required)
+        assert (event == .Some(.Recovered)) == (active && low == required)
+        if high >= required { active = true }
+        if low >= required { active = false }
+        assert active == state.active && state.streak < required
+    }
+}

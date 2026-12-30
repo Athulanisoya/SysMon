@@ -16,6 +16,7 @@ priv struct SystemSample {
     gpu_at_ns: u64
     processes: ProcessReport
     processes_at_ns: u64
+    alerts: Vec<ResourceAlert> = []
 }
 
 priv struct CoreSampler {

@@ -1,0 +1,78 @@
+namespace sysmon
+
+priv fn test_alert(status: AlertStatus) -> ResourceAlert {
+    ResourceAlert {
+        key: AlertKey { metric: .Memory }, target: "RAM", value: .Some(94.25),
+        threshold: 90, samples: 3, status,
+    }
+}
+
+test "alert lines preserve units and thresholds when shortening untrusted labels" {
+    let alert = test_alert(.Raised)
+    alert.key.metric = .Download
+    alert.target = "Download LAN\n\r${std.text.repeat("音楽", 40)}"
+    let line = alert_line(alert, 79)
+    assert line.starts_with("ALERT  Download LAN\\n\\r") && line.contains("…")
+    assert line.ends_with(" MiB/s  limit 90 MiB/s") && std.text.str_width(line) <= 79
+    let full = alert_line(alert, 0)
+    assert !full.contains("\n") && !full.contains("\r") && !full.contains("…")
+    alert.key.metric = .GpuTemp
+    alert.target = "GPU 0 temp"
+    alert.status = .Unavailable
+    alert.value = .None
+    assert alert_line(alert, 79) == "UNAVAILABLE  GPU 0 temp  N/A  limit 90°C"
+}
+
+test "alert output prints changes once to stderr and keeps stdout clean" {
+    provide { std.sys.Stdio.Capture } {
+        let monitor = alert_monitor(2)
+        monitor.limits.insert(.Cpu, 90)
+        let frame = example_frame()
+        for v in [90.0f64, 91.0, 98.0, 95.0, 85.0, 79.0, 70.0] {
+            frame.cpu = .Percent(v)
+            let rows = evaluate_alerts(mut monitor, frame)
+            report_alerts(rows, "2026-01-01T00:00:00Z")
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let lines = std.sys.Stdio.Capture.stderr_text()?.lines()
+        assert lines.len() == 2
+        assert lines[0] == "2026-01-01T00:00:00Z  ALERT  CPU  91.0%  limit 90%"
+        assert lines[1] == "2026-01-01T00:00:00Z  RECOVERED  CPU  79.0%  limit 90%"
+    }
+}
+
+test "alert live display prioritizes changes and rotates ongoing alerts in a bounded area" {
+    let a = test_alert(.Active)
+    a.target = "First"
+    let b = test_alert(.Active)
+    b.target = "Second"
+    let c = test_alert(.Recovered)
+    c.target = "Third"
+    c.value = .Some(75.0)
+    let rows = [move a, move b, move c]
+    let lines: Vec<str> = []
+    let screen = Screen { live: true, height: 24 }
+    append_alerts(mut lines, rows, screen)
+    assert lines.len() == 2 && lines[0].starts_with("RECOVERED  Third")
+    assert lines[1].starts_with("ACTIVE  First") && lines[1].ends_with("(+1 more)")
+    screen.alert_offset = 1
+    lines.clear()
+    append_alerts(mut lines, rows, screen)
+    assert lines.len() == 2 && lines[1].starts_with("ACTIVE  Second")
+}
+
+test "alert live frames erase expired rows on recovery and preserve system details" {
+    provide { std.sys.Stdio.Capture } {
+        let screen = Screen { live: true }
+        let memory = memory_reading(10, 1, 16, 8)
+        let count = write_frame("CPU", memory, .Ok([test_volume()]), .Ok([]), .Disabled, .Disabled, .Disabled,
+            [test_alert(.Raised)], screen)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("ALERT  RAM") && out.contains("Disk C: Data") && out.contains("Network  ")
+        std.sys.Stdio.Capture.clear_stdout()
+        screen.previous_rows = count
+        let smaller = write_frame("CPU", memory, .Ok([test_volume()]), .Ok([]), .Disabled, .Disabled, .Disabled,
+            [], screen)?
+        assert count == smaller + 1 && std.sys.Stdio.Capture.stdout_text()?.ends_with("[1A")
+    }
+}

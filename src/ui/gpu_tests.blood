@@ -44,7 +44,7 @@ test "GPU enumeration failure preserves other collectors in a combined frame" {
     provide { std.sys.Stdio.Capture } {
         let processes = ProcessReport.Ready { rows: [example_process(7)], top: 1, sort: .Cpu }
         let _ = write_frame("CPU  25.0%", memory_reading(8, 4, 16, 10), .Ok([test_volume()]),
-            .Ok([test_network_reading()]), processes, .Values([.Some(50.0)]), .Failed(-1), Screen { live: false })?
+            .Ok([test_network_reading()]), processes, .Values([.Some(50.0)]), .Failed(-1), [], Screen { live: false })?
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.lines().len() == 1 && out.contains("GPU  N/A") && out.contains("NTSTATUS -1")
         assert out.contains("Logical CPUs") && out.contains("RAM  50.0%") && out.contains("Disk C: Data")
@@ -61,7 +61,7 @@ test "GPU rows fit with a process and zero-traffic interfaces on short screens" 
         }
         let screen = Screen { live: true, height: 15 }
         let count = write_frame("CPU", .Invalid, .Ok([]), .Ok([test_network_reading(), move idle]),
-            processes, .Disabled, gpu, screen)?
+            processes, .Disabled, gpu, [], screen)?
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert count == 13 && out.contains("GPU 0") && out.contains("GPU 1") && out.contains("Example.exe")
         assert out.contains("Received 1.00 MiB") && out.contains("Upload 0.00 B/s  Total 0 B")

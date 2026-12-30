@@ -1,0 +1,52 @@
+namespace sysmon
+
+priv fn alert_line(alert: ResourceAlert, width: u64) -> str {
+    let status = match alert.status {
+        .Raised => "ALERT",
+        .Active => "ACTIVE",
+        .Recovered => "RECOVERED",
+        .Unavailable => "UNAVAILABLE",
+    }
+    let unit = match alert.key.metric {
+        .GpuTemp => "°C",
+        .Download | .Upload => " MiB/s",
+        _ => "%",
+    }
+    let value = if alert.value is .Some(v) { "${std.text.fmt_f64_fixed(v, 1)}$unit" } else { "N/A" }
+    let detail = "  $value  limit ${alert.threshold}$unit"
+    let fixed = status.len() + 2 + std.text.str_width(detail)
+    let label = std.text.escape_term_hazards(alert.target)
+    if width == 0 { return "$status  $label$detail" }
+    let room = if width > fixed { width - fixed } else { 0 }
+    fit_label("$status  ${fit_label(label, room)}$detail", width)
+}
+
+// Plain output remains one sample per line. Send just the changes to stderr.
+priv fn report_alerts(alerts: [ResourceAlert], utc: str) needs { std.sys.Stdio } {
+    for alert in alerts {
+        if alert.status != .Active {
+            std.sys.Stdio.eprintln("$utc  ${alert_line(alert, 0)}")
+        }
+    }
+}
+
+// Show changes first. Rotate through ongoing alerts on crowded screens.
+priv fn append_alerts(mut lines: Vec<str>, alerts: [ResourceAlert], screen: Screen) {
+    if alerts.is_empty() { return }
+    let slots: u64 = if screen.height > 0 && screen.height <= 26 { 2 } else { 4 }
+    let shown: u64 = 0
+    let suffix = if alerts.len() > slots { "  (+${alerts.len() - slots} more)" } else { "" }
+    for ongoing in [false, true] {
+        let offset = if ongoing && alerts.len() > slots { screen.alert_offset % alerts.len() } else { 0 }
+        for i in 0..alerts.len() {
+            let row = alerts[(i + offset) % alerts.len()]
+            if (row.status == .Active) != ongoing { continue }
+            shown += 1
+            if shown == slots {
+                lines.push("${alert_line(row, 79 - suffix.len())}$suffix")
+                return
+            }
+            lines.push(alert_line(row, 79))
+        }
+    }
+}
