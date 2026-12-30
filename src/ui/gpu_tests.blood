@@ -1,0 +1,69 @@
+namespace sysmon
+
+priv fn example_gpu_reading() -> GpuReading {
+    let adapter = example_gpu(GpuId { luid: 42, physical: 1 })
+    adapter.capacity = .Some(GpuCapacity { dedicated: 4_294_967_296, shared: 8_589_934_592 })
+    adapter.temperature = .Some(51.5)
+    GpuReading { adapter, percent: .Some(25.0), dedicated: .Some(536_870_912), shared: .Some(0) }
+}
+
+test "GPU displays physical identity temperature and independent used and capacity values" {
+    let row = example_gpu_reading()
+    let plain = gpu_line(1, row, false)
+    assert plain == "GPU 1  Example Graphics  LUID 000000000000002a phys 1  25.0%  Temp 51.5°C  Dedicated 0.50/4.00 GiB  Shared 0.00/8.00 GiB"
+    row.adapter.temperature = .None
+    row.dedicated = .None
+    row.percent = .None
+    let missing = gpu_line(1, row, false)
+    assert missing.contains("N/A  Temp N/A  Dedicated N/A/4.00 GiB  Shared 0.00/8.00 GiB")
+    row.adapter.capacity = .None
+    assert gpu_line(1, row, true).ends_with("D N/A/N/A S 0.00/N/A GiB")
+}
+
+test "GPU limits live names by terminal width and escapes controls in both modes" {
+    let row = example_gpu_reading()
+    row.adapter.name = "Device\n\r${std.text.repeat("音楽", 40)}"
+    let live = gpu_line(0, row, true)
+    assert std.text.str_width(live) <= 79 && live.contains("…") && live.ends_with("8.00 GiB")
+    assert !live.contains("\n") && !live.contains("\r")
+    let plain = gpu_line(0, row, false)
+    assert plain.contains("Device\\n\\r") && !plain.contains("…")
+}
+
+test "GPU handles missing adapters and partial counters while retaining working measurements" {
+    let lines: Vec<str> = []
+    append_gpus(mut lines, .Disabled, true)
+    assert lines.is_empty()
+    append_gpus(mut lines, .Ready { rows: [], counter_error: .None }, true)
+    assert lines.len() == 1 && lines[0].contains("No hardware")
+    append_gpus(mut lines, .Ready { rows: [example_gpu_reading()], counter_error: .Some(0xC0000BB8) }, true)
+    assert lines.len() == 3 && lines[1].contains("51.5°C") && lines[2].contains("PDH 0xc0000bb8")
+}
+
+test "GPU enumeration failure preserves other collectors in a combined frame" {
+    provide { std.sys.Stdio.Capture } {
+        let processes = ProcessReport.Ready { rows: [example_process(7)], top: 1, sort: .Cpu }
+        let _ = write_frame("CPU  25.0%", memory_reading(8, 4, 16, 10), .Ok([test_volume()]),
+            .Ok([test_network_reading()]), processes, .Values([.Some(50.0)]), .Failed(-1), Screen { live: false })?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.lines().len() == 1 && out.contains("GPU  N/A") && out.contains("NTSTATUS -1")
+        assert out.contains("Logical CPUs") && out.contains("RAM  50.0%") && out.contains("Disk C: Data")
+        assert out.contains("Network  ") && out.contains("PID 7")
+    }
+}
+
+test "GPU rows fit with a process and zero-traffic interfaces on short screens" {
+    provide { std.sys.Stdio.Capture } {
+        let processes = ProcessReport.Ready { rows: [example_process(7)], top: 1, sort: .Cpu }
+        let gpu = GpuReport.Ready { rows: [example_gpu_reading(), example_gpu_reading()], counter_error: .None }
+        let idle = NetworkReading {
+            name: "Idle", traffic: Traffic { received: 0, sent: 0 }, rates: .Some(TransferRates { download: 0.0, upload: 0.0 }),
+        }
+        let screen = Screen { live: true, height: 15 }
+        let count = write_frame("CPU", .Invalid, .Ok([]), .Ok([test_network_reading(), move idle]),
+            processes, .Disabled, gpu, screen)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert count == 13 && out.contains("GPU 0") && out.contains("GPU 1") && out.contains("Example.exe")
+        assert out.contains("Received 1.00 MiB") && out.contains("Upload 0.00 B/s  Total 0 B")
+    }
+}

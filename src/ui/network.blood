@@ -14,29 +14,38 @@ priv fn traffic_size(bytes: u64, live: bool) -> str {
     "$bytes B"
 }
 
-priv fn network_lines(reading: NetworkReading, live: bool) -> (str, str) {
+priv fn network_rates(reading: NetworkReading, live: bool, suffix: str) -> str {
     let speeds = match reading.rates {
         .Some(r) => "Download ${network_size(r.download)}/s  Upload ${network_size(r.upload)}/s",
         .None => "Download N/A  Upload N/A",
     }
     let label = std.text.escape_term_hazards(reading.name)
     let prefix = "Network  "
-    let fixed = prefix.len() + 2 + speeds.len()
+    let fixed = prefix.len() + 2 + speeds.len() + suffix.len()
     let name = if live && fixed < 79 { fit_label(label, 79 - fixed) } else { move label }
+    "$prefix$name  $speeds$suffix"
+}
+
+priv fn network_lines(reading: NetworkReading, live: bool) -> (str, str) {
     let rx = reading.traffic.received
     let tx = reading.traffic.sent
     let received = traffic_size(rx, live)
     let sent = traffic_size(tx, live)
     let total = if tx <= std.u64.MAX - rx { traffic_size(rx + tx, live) } else { "N/A" }
     let indent = if live { "         " } else { "" }
-    ("$prefix$name  $speeds", "${indent}Received $received  Sent $sent  Total $total")
+    (network_rates(reading, live, ""), "${indent}Received $received  Sent $sent  Total $total")
 }
 
-priv fn append_network(mut lines: Vec<str>, network: Result<Vec<NetworkReading>, u32>, live: bool) {
+priv fn append_network(mut lines: Vec<str>, network: Result<Vec<NetworkReading>, u32>, live: bool, compact: bool) {
     match network {
         .Ok(readings) => {
             if readings.is_empty() { lines.push("Network  No active interfaces") }
             for reading in readings {
+                // A zero total implies both cumulative byte counts are zero.
+                if compact && reading.traffic.received == 0 && reading.traffic.sent == 0 {
+                    lines.push(network_rates(reading, live, "  Total 0 B"))
+                    continue
+                }
                 let (rates, totals) = network_lines(reading, live)
                 lines.push(move rates)
                 lines.push(move totals)

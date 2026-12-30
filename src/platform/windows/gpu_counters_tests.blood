@@ -1,0 +1,36 @@
+namespace sysmon
+
+test "GPU counter query decodes live instances and closes all handles" {
+    provide { WindowsGpuCounters, std.Unsafe } {
+        let query = GpuQuery { items: [] }
+        let sample = read_gpu_counters(mut query)
+        close_gpu_query(mut query)
+        assert query.handle == 0 && query.engine == 0 && query.shared == 0 && query.dedicated == 0
+        for entry in sample.engines {
+            assert entry.time.at > 0
+            assert parse_gpu_engine(entry.instance) is .Some(key) && key.0 == entry.id && key.1 == entry.node
+        }
+        if sample.error is .Some(status) { assert status != 0 }
+        close_gpu_query(mut query)
+    }
+}
+
+test "GPU counters match both LUID halves and physical index regardless of engine type" {
+    let id = GpuId { luid: 0xFFFF00000000abcd, physical: 2 }
+    let memory = "luid_0xFFFF0000_0x0000abcd_phys_2"
+    assert parse_gpu_memory(memory) == .Some(id)
+    let name = "pid_444_${memory}_eng_12_engtype_Video_Decode"
+    assert parse_gpu_engine(name) is .Some(entry) && entry.0 == id && entry.1 == 12
+}
+
+test "GPU counters reject totals malformed names and out-of-range numbers" {
+    let memory = "luid_0x00000000_0x00000001_phys_0"
+    assert parse_gpu_memory("_Total").is_none()
+    assert parse_gpu_memory("luid_0x00000000_0x0000000Z_phys_1").is_none()
+    assert parse_gpu_memory("luid_0x00000000_0x00000000_phys_4294967296").is_none()
+    assert parse_gpu_memory("${memory}_extra").is_none()
+    assert parse_gpu_engine("pid_x_${memory}_eng_0_engtype_3D").is_none()
+    assert parse_gpu_engine("pid_1_${memory}_eng_1").is_none()
+    assert parse_gpu_engine("pid_1_${memory}_eng_4294967296_engtype_3D").is_none()
+    assert parse_gpu_engine("_Total").is_none()
+}

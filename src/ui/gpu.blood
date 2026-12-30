@@ -1,0 +1,44 @@
+namespace sysmon
+
+priv fn gpu_memory(used: Option<u64>, limit: Option<u64>) -> str {
+    let usage = if used is .Some(bytes) { gib(bytes, 2) } else { "N/A" }
+    let capacity = if limit is .Some(bytes) { gib(bytes, 2) } else { "N/A" }
+    "$usage/$capacity"
+}
+
+priv fn gpu_line(index: u64, reading: GpuReading, live: bool) -> str {
+    let adapter = reading.adapter
+    let name = std.text.escape_term_hazards(adapter.name)
+    let load = if reading.percent is .Some(value) { percentage(value) } else { "N/A" }
+    let temp = if adapter.temperature is .Some(c) { "${std.text.fmt_f64_fixed(c, 1)}°C" } else { "N/A" }
+    let (video, system): (Option<u64>, Option<u64>) = match adapter.capacity {
+        .Some(sizes) => (.Some(sizes.dedicated), .Some(sizes.shared)),
+        .None => (.None, .None),
+    }
+    let dedicated = gpu_memory(reading.dedicated, video)
+    let shared = gpu_memory(reading.shared, system)
+    if live {
+        let prefix = "GPU $index "
+        let stats = "  $load  $temp  D $dedicated S $shared GiB"
+        let width = std.text.str_width(stats) + prefix.len()
+        let room = if width < 79 { 79 - width } else { 0 }
+        return fit_label("$prefix${fit_label(name, room)}$stats", 79)
+    }
+    let id = std.text.fmt_hex_u64(adapter.id.luid, 16)
+    "GPU $index  $name  LUID $id phys ${adapter.id.physical}  $load  Temp $temp  Dedicated $dedicated GiB  Shared $shared GiB"
+}
+
+priv fn append_gpus(mut lines: Vec<str>, report: GpuReport, live: bool) {
+    match report {
+        .Disabled => (),
+        .Failed(code) => lines.push("GPU  N/A    D3DKMTEnumAdapters failed (NTSTATUS $code)"),
+        .Ready { rows, counter_error } => {
+            if rows.is_empty() { lines.push("GPU  N/A    No hardware graphics adapters found") }
+            for i in 0..rows.len() { lines.push(gpu_line(i, rows[i], live)) }
+            if counter_error is .Some(status) {
+                let reason = if status == 0x800007D5 { "No data" } else { "Some data unavailable" }
+                lines.push("GPU counters  $reason    PDH 0x${std.text.fmt_hex_u64(status.to_u64(), 8)}")
+            }
+        },
+    }
+}

@@ -1,0 +1,144 @@
+namespace sysmon
+
+// d3dkmthk.h D3DKMT_ADAPTERINFO and D3DKMT_ENUMADAPTERS.
+// A Windows LUID has two four-byte halves and four-byte alignment.
+@repr(C)
+@derive(Copy)
+priv struct AdapterInfo {
+    handle: u32 = 0
+    low: u32 = 0
+    high: u32 = 0
+    sources: u32 = 0
+    precise: i32 = 0
+}
+
+@repr(C)
+priv struct AdapterList {
+    count: u32 = 16
+    entries: [AdapterInfo; 16] = [AdapterInfo {}; 16]
+}
+
+@repr(C)
+@derive(Copy)
+priv struct AdapterRequest {
+    handle: u32
+    kind: u32
+    data: u64
+    size: u32
+}
+
+@repr(C)
+@derive(Copy)
+priv struct SegmentSizes {
+    video: u64
+    system: u64
+    shared: u64
+}
+
+@repr(C)
+@derive(Copy)
+priv struct AdapterPerf {
+    physical: u32
+    memory_frequency: u64
+    max_frequency: u64
+    overclock_frequency: u64
+    memory_bandwidth: u64
+    pcie_bandwidth: u64
+    fan: u32
+    power: u32
+    temperature: u32
+    power_override: u8
+}
+
+priv extern service WindowsGpu {
+    fn enumerate(mut list: AdapterList) -> i32 = "D3DKMTEnumAdapters"
+    fn info(request: AdapterRequest) -> i32 = "D3DKMTQueryAdapterInfo"
+    fn close(mut handle: u32) -> i32 = "D3DKMTCloseAdapter"
+    fn allocate(flags: u32, bytes: u64) -> u64 = "LocalAlloc"
+    fn release(address: u64) -> u64 = "LocalFree"
+}
+
+priv fn free_gpu_buffer(address: u64) needs { WindowsGpu } {
+    let _ = WindowsGpu.release(address)
+}
+
+// The API requires an embedded writable pointer. Allocate a fixed, zeroed
+// buffer (LPTR) and copy the result before the deferred release.
+priv fn adapter_field<T: std.Copy>(handle: u32, kind: u32, physical: u32) -> Option<T>
+    needs { WindowsGpu, std.Unsafe } {
+    let bytes = std.mem.size_of<T>()
+    if bytes < 4 || bytes > std.u32.MAX.to_u64() { return .None }
+    let data = WindowsGpu.allocate(0x40, bytes)
+    if data == 0 { return .None }
+    defer free_gpu_buffer(data)
+    if physical != 0 {
+        std.ffi.MutPtr.from_raw<u32>(data).write(physical)
+    }
+    let request = AdapterRequest { handle, kind, data, size: bytes.to_u32() }
+    if WindowsGpu.info(request) != 0 { return .None }
+    .Some(std.ffi.Ptr.from_raw<T>(data).read())
+}
+
+priv fn gpu_name(handle: u32, luid: u64) -> str needs { WindowsGpu, std.Unsafe } {
+    // D3DKMT_ADAPTERREGISTRYINFO contains four MAX_PATH UTF-16 strings.
+    // The first is AdapterString. Try the render-only selector as a fallback.
+    let selectors: [u32; 2] = [8, 54]
+    for kind in selectors {
+        if adapter_field<[u16; 1040]>(handle, kind, 0) is .Some(info) {
+            let name = std.sys.utf16_slice_to_utf8(info[..260]) ?? ""
+            if !name.is_empty() { return name }
+        }
+    }
+    "Adapter ${std.text.fmt_hex_u64(luid, 8)}"
+}
+
+priv fn gpu_capacity(handle: u32) -> Option<GpuCapacity> needs { WindowsGpu, std.Unsafe } {
+    let sizes = adapter_field<SegmentSizes>(handle, 3, 0)?
+    if sizes.video > std.u64.MAX - sizes.system { return .None }
+    .Some(GpuCapacity { dedicated: sizes.video + sizes.system, shared: sizes.shared })
+}
+
+priv fn gpu_temperature(handle: u32, physical: u32) -> Option<f64> needs { WindowsGpu, std.Unsafe } {
+    let data = adapter_field<AdapterPerf>(handle, 62, physical)?
+    gpu_degrees(data.temperature)
+}
+
+priv fn gpu_degrees(raw: u32) -> Option<f64> {
+    // Tenths of a degree Celsius. Reject missing and implausible sensor values.
+    if raw == 0 || raw > 2000 { return .None }
+    .Some(raw.to_f64() / 10.0)
+}
+
+priv fn graphics_device(flags: u32) -> bool {
+    // RenderSupported, excluding SoftwareDevice and ComputeOnly.
+    (flags & 0x805) == 1
+}
+
+priv fn read_gpu_adapters() -> Result<Vec<GpuAdapter>, i32> needs { WindowsGpu, std.Unsafe } {
+    let list = AdapterList {}
+    let status = WindowsGpu.enumerate(mut list)
+    if status != 0 { return .Err(status) }
+    let adapters: Vec<GpuAdapter> = []
+    for i in 0..list.entries.len() {
+        if i >= list.count.to_u64() { break }
+        let item = list.entries[i]
+        let handle = item.handle
+        if handle == 0 { continue }
+        let luid = item.high.to_u64() * 4_294_967_296 + item.low.to_u64()
+        let flags = adapter_field<u32>(handle, 15, 0) ?? adapter_field<u32>(handle, 57, 0) ?? 0
+        if graphics_device(flags) {
+            let count = adapter_field<u32>(handle, 30, 0) ?? 1
+            let name = gpu_name(handle, luid)
+            let capacity: Option<GpuCapacity> = if count == 1 { gpu_capacity(handle) } else { .None }
+            if count > 0 && count <= 32 {
+                for n in 0..count.to_u64() {
+                    let id = GpuId { luid, physical: n.to_u32() }
+                    let temperature = gpu_temperature(handle, id.physical)
+                    adapters.push(GpuAdapter { id, name: name.clone(), capacity, temperature })
+                }
+            }
+        }
+        let _ = WindowsGpu.close(mut handle)
+    }
+    .Ok(move adapters)
+}

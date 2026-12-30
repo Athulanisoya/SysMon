@@ -40,7 +40,7 @@ test "terminal labels respect Unicode cell boundaries and cannot inject rows" {
 test "one inaccessible drive leaves other drives and metrics visible" {
     let blocked = DiskVolume { drive: "D:", label: .None, reading: .ReadFailed(21), at_ns: 2 }
     provide { std.sys.Stdio.Capture } {
-        let _ = write_frame("CPU  5.0%", memory_reading(100, 50, 10, 5), .Ok([test_volume(), move blocked]), .Ok([]), .Disabled, .Disabled, Screen { live: false })?
+        let _ = write_frame("CPU  5.0%", memory_reading(100, 50, 10, 5), .Ok([test_volume(), move blocked]), .Ok([]), .Disabled, .Disabled, .Disabled, Screen { live: false })?
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.lines().len() == 1
         assert output.contains("CPU  5.0%") && output.contains("RAM  50.0%")
@@ -51,12 +51,12 @@ test "one inaccessible drive leaves other drives and metrics visible" {
 
 test "redraw adjusts the cursor and clears stale rows when drive count changes" {
     provide { std.sys.Stdio.Capture } {
-        let first = write_frame("CPU", .Invalid, .Ok([test_volume()]), .Ok([]), .Disabled, .Disabled, Screen { live: true })?
-        let second = write_frame("CPU", .Invalid, .Ok([test_volume(), test_volume()]), .Ok([]), .Disabled, .Disabled, Screen { live: true, previous_rows: first })?
+        let first = write_frame("CPU", .Invalid, .Ok([test_volume()]), .Ok([]), .Disabled, .Disabled, .Disabled, Screen { live: true })?
+        let second = write_frame("CPU", .Invalid, .Ok([test_volume(), test_volume()]), .Ok([]), .Disabled, .Disabled, .Disabled, Screen { live: true, previous_rows: first })?
         assert first == 5 && second == 6
         assert std.sys.Stdio.Capture.stdout_text()?.contains("[5A")
         std.sys.Stdio.Capture.clear_stdout()
-        let third = write_frame("CPU", .Invalid, .Ok([test_volume()]), .Ok([]), .Disabled, .Disabled, Screen { live: true, previous_rows: second })?
+        let third = write_frame("CPU", .Invalid, .Ok([test_volume()]), .Ok([]), .Disabled, .Disabled, .Disabled, Screen { live: true, previous_rows: second })?
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert third == 5 && output.contains("[6A")
         assert output.contains("[2K\n") && output.ends_with("[1A")

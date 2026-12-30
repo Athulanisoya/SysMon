@@ -15,8 +15,11 @@ Package {
             "GetIfTable2", "FreeMibTable",
             "CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW",
             "OpenProcess", "GetProcessTimes", "K32GetProcessMemoryInfo",
-            "GetExitCodeProcess", "GetActiveProcessorCount", "CloseHandle"
+            "GetExitCodeProcess", "GetActiveProcessorCount", "CloseHandle",
+            "D3DKMTEnumAdapters", "D3DKMTQueryAdapterInfo", "D3DKMTCloseAdapter",
+            "LocalAlloc", "LocalFree", "PdhOpenQueryW", "PdhAddEnglishCounterW",
+            "PdhCollectQueryData", "PdhGetRawCounterArrayW", "PdhCloseQuery"
         ]
-        windows: Link { libs: ["iphlpapi"] }
+        windows: Link { libs: ["iphlpapi", "gdi32", "pdh"] }
     }
 }

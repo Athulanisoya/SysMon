@@ -1,25 +1,29 @@
 namespace sysmon
 
-test "system sample keeps distinct acquisition times for CPU memory network and disks" {
+test "system sample keeps distinct acquisition times for CPU memory network disks and GPU" {
     provide { std.Unsafe } {
-        provide { WindowsCpu, WindowsCores, WindowsMemory, WindowsNetwork, WindowsDisk, WindowsProcesses, std.sys.Clock.Test } {
+        provide { WindowsCpu, WindowsCores, WindowsMemory, WindowsNetwork, WindowsDisk, WindowsProcesses,
+            WindowsGpu, WindowsGpuCounters, std.sys.Clock.Test } {
             std.sys.Clock.Test.set_step(std.time.millis(2))
             let sampler = cpu_sampler(read_cpu())
             let baseline = NetworkBaseline { counters: Map.new() }
             let processes = ProcessSampler { top: 5, sort: .Cpu, previous: Map.new() }
             let logical = core_sampler(false)
-            let sample = sample_system(mut sampler, mut logical, mut baseline, mut processes)
+            let graphics = gpu_sampler(false)
+            let sample = sample_system(mut sampler, mut logical, mut baseline, mut graphics, mut processes)
+            assert sample.gpu is .Disabled && graphics.query.handle == 0
             assert sample.cores is .Disabled && logical.query.address == 0
             assert sample.memory_at_ns == sample.cpu_at_ns + 2_000_000
             assert sample.network_at_ns == sample.memory_at_ns + 2_000_000
             assert baseline.at_ns == sample.network_at_ns
-            assert processes.previous.get_view(std.os.current_pid()) is .Some(t) && t.at_ns > sample.network_at_ns
+            assert processes.previous.get_view(std.os.current_pid()) is .Some(t) && t.at_ns > sample.gpu_at_ns
             if sample.disks is .Ok(volumes) {
                 let previous = sample.network_at_ns
                 for volume in volumes {
                     assert volume.at_ns == previous + 2_000_000
                     previous = volume.at_ns
                 }
+                assert sample.gpu_at_ns == previous + 2_000_000
             }
             assert sampler.history.back() is .Some(entry) && entry.at_ns == sample.cpu_at_ns
         }

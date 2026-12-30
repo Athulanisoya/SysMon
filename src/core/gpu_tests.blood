@@ -1,0 +1,74 @@
+namespace sysmon
+
+priv fn example_gpu(id: GpuId) -> GpuAdapter {
+    GpuAdapter { id, name: "Example Graphics", capacity: .None, temperature: .None }
+}
+
+priv fn example_engine(id: GpuId, instance: str, node: u32, running: u64, at: u64) -> GpuEngine {
+    GpuEngine { id, instance: instance.clone(), node, time: GpuTime { running, at } }
+}
+
+test "GPU percentage is bounded and independent of timer offsets" (seed: u64, mut t: std.Tape) {
+    let elapsed = t.uint_span(1, 10_000_000)
+    let busy = t.uint_span(0, elapsed * 2)
+    let at = t.uint_span(0, std.u64.MAX - elapsed)
+    let running = t.uint_span(0, std.u64.MAX - busy)
+    let before = GpuTime { running, at }
+    let after = GpuTime { running: running + busy, at: at + elapsed }
+    let actual = engine_percent(before, after) ?? -1.0
+    assert actual >= 0.0 && actual <= 100.0
+    let expected = if busy >= elapsed { 100.0 } else { 100.0 * busy.to_f64() / elapsed.to_f64() }
+    let error = actual - expected
+    assert error > -0.000001 && error < 0.000001
+}
+
+test "GPU engine rejects counter resets and stale timestamps but keeps measured idle" {
+    let before = GpuTime { running: 10, at: 100 }
+    assert engine_percent(before, before).is_none()
+    assert engine_percent(before, GpuTime { running: 12, at: 99 }).is_none()
+    assert engine_percent(before, GpuTime { running: 9, at: 101 }).is_none()
+    assert engine_percent(before, GpuTime { running: 10, at: 101 }) == .Some(0.0)
+    assert engine_percent(before, GpuTime { running: 12, at: 101 }) == .Some(100.0)
+}
+
+test "GPU load sums processes on one engine and takes the busiest independent engine per adapter" {
+    let a = GpuId { luid: 22, physical: 0 }
+    let b = GpuId { luid: 22, physical: 1 }
+    let previous: Map<str, GpuTime> = Map.new()
+    let baseline = GpuCounters {
+        engines: [example_engine(a, "first", 0, 5, 100), example_engine(a, "second", 0, 6, 100),
+            example_engine(a, "copy", 1, 0, 100), example_engine(b, "other", 0, 0, 100)],
+        dedicated: [], shared: [],
+    }
+    let first = record_gpus(mut previous, [example_gpu(a), example_gpu(b)], move baseline)
+    assert first is .Ready { rows, .. } && rows.len() == 2 && rows[0].percent.is_none() && rows[1].percent.is_none()
+    let next = GpuCounters {
+        engines: [example_engine(b, "other", 0, 80, 200), example_engine(a, "copy", 1, 40, 200),
+            example_engine(a, "second", 0, 36, 200), example_engine(a, "first", 0, 25, 200),
+            example_engine(a, "new", 1, 99, 200)],
+        dedicated: [GpuBytes { id: a, bytes: 0 }], shared: [GpuBytes { id: b, bytes: 1024 }],
+    }
+    let result = record_gpus(mut previous, [example_gpu(b), example_gpu(a)], move next)
+    assert result is .Ready { rows, .. } && rows.len() == 2
+    if result is .Ready { rows, .. } {
+        assert rows[0].percent == .Some(80.0) && rows[1].percent == .Some(50.0)
+        assert rows[0].shared == .Some(1024) && rows[0].dedicated.is_none()
+        assert rows[1].shared.is_none() && rows[1].dedicated == .Some(0)
+    }
+    let over = [example_engine(a, "first", 0, 90, 300), example_engine(a, "second", 0, 90, 300)]
+    assert busiest_engine(a, over, previous) == .Some(100.0)
+}
+
+test "GPU counter failures drop stale engine baselines and preserve independent memory data" {
+    let id = GpuId { luid: 5, physical: 0 }
+    let previous: Map<str, GpuTime> = Map.new()
+    previous.insert("old", GpuTime { running: 1, at: 1 })
+    let partial = GpuCounters {
+        engines: [], dedicated: [], shared: [GpuBytes { id, bytes: 12 }], error: .Some(5),
+    }
+    let report = record_gpus(mut previous, [example_gpu(id)], move partial)
+    assert previous.is_empty()
+    assert report is .Ready { rows, counter_error } && counter_error == .Some(5) && rows[0].shared == .Some(12)
+    let resumed = [example_engine(id, "old", 0, 8, 20)]
+    assert busiest_engine(id, resumed, previous).is_none()
+}

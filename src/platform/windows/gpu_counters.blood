@@ -1,0 +1,171 @@
+namespace sysmon
+
+// PDH_RAW_COUNTER_ITEM_W, including the two 32-bit words in its FILETIME.
+@repr(C)
+@derive(Copy)
+priv struct GpuCounterItem {
+    name: u64 = 0
+    status: u32 = 0
+    stamp_low: u32 = 0
+    stamp_high: u32 = 0
+    first: i64 = 0
+    second: i64 = 0
+    multi: u32 = 0
+}
+
+priv extern service WindowsGpuCounters {
+    fn open(source: Option<std.ffi.Ptr<u16>>, data: u64, mut query: u64) -> u32 = "PdhOpenQueryW"
+    fn add(query: u64, @ptr path: [u16], data: u64, mut counter: u64) -> u32 = "PdhAddEnglishCounterW"
+    fn collect(query: u64) -> u32 = "PdhCollectQueryData"
+    fn values(counter: u64, mut bytes: u32, mut count: u32, @ptr mut items: [GpuCounterItem]) -> u32 = "PdhGetRawCounterArrayW"
+    fn close(query: u64) -> u32 = "PdhCloseQuery"
+}
+
+priv struct GpuQuery {
+    handle: u64 = 0
+    engine: u64 = 0
+    dedicated: u64 = 0
+    shared: u64 = 0
+    items: Vec<GpuCounterItem>
+}
+
+priv fn close_gpu_query(mut query: GpuQuery) needs { WindowsGpuCounters } {
+    if query.handle != 0 {
+        let _ = WindowsGpuCounters.close(query.handle)
+        query.handle = 0
+        query.engine = 0
+        query.dedicated = 0
+        query.shared = 0
+    }
+}
+
+priv fn add_gpu_counter(query: u64, mut counter: u64, path: str, mut error: Option<u32>)
+    needs { WindowsGpuCounters } {
+    if counter != 0 { return }
+    let result: u64 = 0
+    let status = WindowsGpuCounters.add(query, std.sys.utf8_to_utf16_nul(path), 0, mut result)
+    if status == 0 { counter = result } else { error = .Some(status) }
+}
+
+priv fn gpu_counter_rows(counter: u64, mut items: Vec<GpuCounterItem>, mut error: Option<u32>) -> u64
+    needs { WindowsGpuCounters } {
+    if counter == 0 { return 0 }
+    // The array includes variable-length names. Retry by growing the
+    // actual buffer, not by trusting the returned size on PDH_MORE_DATA.
+    if items.is_empty() { items = Vec.filled<GpuCounterItem>(1024, GpuCounterItem {}) }
+    while true {
+        let bytes = (items.len() * std.mem.size_of<GpuCounterItem>()).to_u32()
+        let count: u32 = 0
+        let status = WindowsGpuCounters.values(counter, mut bytes, mut count, mut items)
+        if status == 0x800007D2 && items.len() < 524288 {
+            items = Vec.filled<GpuCounterItem>(items.len() * 2, GpuCounterItem {})
+            continue
+        }
+        if status != 0 || count.to_u64() > items.len() {
+            error = .Some(if status != 0 { status } else { 0xC0000BC6 })
+            return 0
+        }
+        return count.to_u64()
+    }
+    0
+}
+
+// The name belongs to the current PDH buffer. Decode it before reusing
+// that buffer and never allow the pointer to escape into a measurement.
+priv fn gpu_instance(address: u64) -> Option<str> needs { std.Unsafe } {
+    if address == 0 { return .None }
+    let text = std.ffi.Ptr.from_raw<u16>(address)
+    let units: [u16; 256] = [0; 256]
+    for i in 0..units.len() {
+        let unit = text.read_at(i)
+        if unit == 0 {
+            let decoded = try std.sys.utf16_slice_to_utf8(units[..i])
+            return decoded.ok()
+        }
+        units[i] = unit
+    }
+    .None
+}
+
+priv fn gpu_number(value: str, base: u8) -> Option<u32> {
+    let n = std.num.parse_u64_radix(value, base) ?? std.u64.MAX
+    if n > std.u32.MAX.to_u64() { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn gpu_luid_half(value: str) -> Option<u32> {
+    if value.len() != 10 || !value.starts_with("0x") { return .None }
+    gpu_number(value[2..], 16)
+}
+
+priv fn gpu_counter_id(parts: [view str], start: u64) -> Option<GpuId> {
+    if parts.len() < start + 5 || parts[start] != "luid" || parts[start + 3] != "phys" { return .None }
+    let high = gpu_luid_half(parts[start + 1])?
+    let low = gpu_luid_half(parts[start + 2])?
+    let physical = gpu_number(parts[start + 4], 10)?
+    .Some(GpuId { luid: high.to_u64() * 4_294_967_296 + low.to_u64(), physical })
+}
+
+priv fn parse_gpu_engine(name: str) -> Option<(GpuId, u32)> {
+    let parts = std.text.split_views(name, "_")
+    if parts.len() < 11 || parts[0] != "pid" || parts[7] != "eng" || parts[9] != "engtype" { return .None }
+    if gpu_number(parts[1], 10).is_none() { return .None }
+    let id = gpu_counter_id(parts, 2)?
+    let node = gpu_number(parts[8], 10)?
+    .Some((id, node))
+}
+
+priv fn parse_gpu_memory(name: str) -> Option<GpuId> {
+    let parts = std.text.split_views(name, "_")
+    if parts.len() != 5 { return .None }
+    gpu_counter_id(parts, 0)
+}
+
+priv fn read_gpu_memory(counter: u64, mut items: Vec<GpuCounterItem>, mut error: Option<u32>)
+    -> Vec<GpuBytes> needs { WindowsGpuCounters, std.Unsafe } {
+    let readings: Vec<GpuBytes> = []
+    let count = gpu_counter_rows(counter, mut items, mut error)
+    for i in 0..count {
+        let item = items[i]
+        if item.status > 1 || item.first < 0 { continue }
+        if gpu_instance(item.name) is .Some(name) && parse_gpu_memory(name) is .Some(id) {
+            readings.push(GpuBytes { id, bytes: item.first.to_u64() })
+        }
+    }
+    readings
+}
+
+priv fn read_gpu_counters(mut query: GpuQuery) -> GpuCounters needs { WindowsGpuCounters, std.Unsafe } {
+    let sample = GpuCounters { engines: [], dedicated: [], shared: [] }
+    if query.handle == 0 {
+        let handle: u64 = 0
+        let status = WindowsGpuCounters.open(.None, 0, mut handle)
+        if status != 0 {
+            sample.error = .Some(status)
+            return sample
+        }
+        query.handle = handle
+    }
+    add_gpu_counter(query.handle, mut query.engine, r"\GPU Engine(*)\Utilization Percentage", mut sample.error)
+    add_gpu_counter(query.handle, mut query.dedicated, r"\GPU Adapter Memory(*)\Dedicated Usage", mut sample.error)
+    add_gpu_counter(query.handle, mut query.shared, r"\GPU Adapter Memory(*)\Shared Usage", mut sample.error)
+    let status = WindowsGpuCounters.collect(query.handle)
+    if status != 0 {
+        sample.error = .Some(status)
+        close_gpu_query(mut query)
+        return sample
+    }
+    let count = gpu_counter_rows(query.engine, mut query.items, mut sample.error)
+    for i in 0..count {
+        let item = query.items[i]
+        // PDH_CSTATUS_VALID_DATA (0) and PDH_CSTATUS_NEW_DATA (1) only.
+        if item.status > 1 || item.first < 0 || item.second <= 0 { continue }
+        let .Some(instance) = gpu_instance(item.name) else { continue }
+        let .Some(key) = parse_gpu_engine(instance) else { continue }
+        let time = GpuTime { running: item.first.to_u64(), at: item.second.to_u64() }
+        sample.engines.push(GpuEngine { instance, id: key.0, node: key.1, time })
+    }
+    sample.dedicated = read_gpu_memory(query.dedicated, mut query.items, mut sample.error)
+    sample.shared = read_gpu_memory(query.shared, mut query.items, mut sample.error)
+    sample
+}

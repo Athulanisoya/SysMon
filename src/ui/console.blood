@@ -80,7 +80,8 @@ priv struct Screen {
 }
 
 priv fn write_frame(move cpu: str, memory: MemoryReading, disks: Result<Vec<DiskVolume>, u32>,
-    network: Result<Vec<NetworkReading>, u32>, processes: ProcessReport, cores: CoreReport, screen: Screen)
+    network: Result<Vec<NetworkReading>, u32>, processes: ProcessReport, cores: CoreReport, gpu: GpuReport,
+    screen: Screen)
     -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let live = screen.live
     let previous_rows = screen.previous_rows
@@ -88,15 +89,19 @@ priv fn write_frame(move cpu: str, memory: MemoryReading, disks: Result<Vec<Disk
     let system: Vec<str> = []
     system.push(move ram)
     system.push(move address)
+    append_gpus(mut system, gpu, live)
     append_disks(mut system, disks, live)
-    append_network(mut system, network, live)
-    // Leave room for the app title, cursor and at least one process when possible.
-    let reserved = system.len() + 2 + (if processes is .Disabled { 0 } else { 3 })
+    // Reserve the app title, cursor and at least one process when possible.
+    let fixed = 2 + (if processes is .Disabled { 0 } else { 3 })
+    let tight = live && screen.height > 0 && network is .Ok(rows)
+        && fixed + 1 + system.len() + 2 * rows.len() + (if rows.len() > 1 { 1 } else { 0 }) > screen.height
+    append_network(mut system, network, live, tight)
+    let reserved = system.len() + fixed
     let lines = cpu_section(move cpu, cores, screen, reserved)
     lines.append_move(move system)
     let process_screen = screen
-    if screen.live && screen.all_cores && screen.height > 0 && lines.len() + 5 > screen.height {
-        // When the full grid leaves no room for even one process, let the
+    if screen.live && screen.height > 0 && lines.len() + 5 > screen.height {
+        // When the system metrics leave no room for even one process, let the
         // complete frame scroll with the requested process limit.
         process_screen.height = 0
     }
@@ -107,7 +112,7 @@ priv fn write_frame(move cpu: str, memory: MemoryReading, disks: Result<Vec<Disk
         return 0
     }
 
-    // An explicitly requested full grid can be taller than the console.
+    // A frame with many devices or the full CPU grid can be taller than the console.
     // Scroll entire frames in that case instead of moving above the window.
     if screen.height > 0 && (lines.len() + 2 > screen.height || previous_rows + 2 > screen.height) {
         std.sys.Stdio.write_out("${std.text.join(lines, "\n")}\n\n")?

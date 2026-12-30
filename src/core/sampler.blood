@@ -11,6 +11,8 @@ priv struct SystemSample {
     network: Result<Vec<NetworkReading>, u32>
     network_at_ns: u64
     disks: Result<Vec<DiskVolume>, u32>
+    gpu: GpuReport
+    gpu_at_ns: u64
     processes: ProcessReport
 }
 
@@ -30,6 +32,36 @@ priv fn sample_cores(mut sampler: CoreSampler) -> CoreReport needs { WindowsCore
     record_cores(mut sampler.previous, move raw)
 }
 
+priv struct GpuSampler {
+    enabled: bool
+    query: GpuQuery
+    previous: Map<str, GpuTime>
+}
+
+priv fn gpu_sampler(enabled: bool) -> GpuSampler {
+    GpuSampler { enabled, query: GpuQuery { items: [] }, previous: Map.new() }
+}
+
+priv fn sample_gpu(mut sampler: GpuSampler) -> GpuReport needs { WindowsGpu, WindowsGpuCounters, std.Unsafe } {
+    if !sampler.enabled { return .Disabled }
+    match read_gpu_adapters() {
+        .Ok(adapters) => {
+            let counters = if adapters.is_empty() {
+                close_gpu_query(mut sampler.query)
+                GpuCounters { engines: [], dedicated: [], shared: [] }
+            } else {
+                read_gpu_counters(mut sampler.query)
+            }
+            record_gpus(mut sampler.previous, move adapters, move counters)
+        },
+        .Err(code) => {
+            sampler.previous = Map.new()
+            close_gpu_query(mut sampler.query)
+            .Failed(code)
+        },
+    }
+}
+
 priv fn sample_processes(mut sampler: ProcessSampler, memory: MemoryReading) -> ProcessReport
     needs { WindowsProcesses, std.sys.Clock } {
     if sampler.top == 0 { return .Disabled }
@@ -37,10 +69,11 @@ priv fn sample_processes(mut sampler: ProcessSampler, memory: MemoryReading) -> 
     record_processes(mut sampler, read_processes(), processors, memory)
 }
 
-// CPU, network and individual processes have separate measurement intervals.
+// CPU, GPU, network and individual processes have separate measurement intervals.
 priv fn sample_system(mut sampler: CpuSampler, mut logical: CoreSampler,
-    mut baseline: NetworkBaseline, mut processes: ProcessSampler) -> SystemSample
-    needs { WindowsCpu, WindowsCores, WindowsMemory, WindowsNetwork, WindowsDisk, WindowsProcesses, std.Unsafe, std.sys.Clock } {
+    mut baseline: NetworkBaseline, mut graphics: GpuSampler, mut processes: ProcessSampler) -> SystemSample
+    needs { WindowsCpu, WindowsCores, WindowsMemory, WindowsNetwork, WindowsDisk, WindowsProcesses,
+        WindowsGpu, WindowsGpuCounters, std.Unsafe, std.sys.Clock } {
     let counters = read_cpu()
     let cpu_at_ns = std.sys.Clock.now()
     let cores = sample_cores(mut logical)
@@ -51,8 +84,11 @@ priv fn sample_system(mut sampler: CpuSampler, mut logical: CoreSampler,
     let network = record_network(mut baseline, move table, network_at_ns)
     let cpu = record_cpu(mut sampler, counters, cpu_at_ns)
     let disks = read_disks()
+    let gpu = sample_gpu(mut graphics)
+    let gpu_at_ns = std.sys.Clock.now()
     let report = sample_processes(mut processes, memory)
-    SystemSample { cpu, cpu_at_ns, cores, memory, memory_at_ns, network, network_at_ns, disks, processes: report }
+    SystemSample { cpu, cpu_at_ns, cores, memory, memory_at_ns, network, network_at_ns, disks, gpu, gpu_at_ns,
+        processes: report }
 }
 
 @derive(Copy)

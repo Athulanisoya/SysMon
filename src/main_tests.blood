@@ -5,7 +5,7 @@ test "default refresh is one second and the monitor runs continuously" {
     assert options.interval_ms == 1000
     assert options.count.is_none()
     assert options.top == 5 && options.sort == "cpu"
-    assert options.cores == "auto"
+    assert options.cores == "auto" && options.gpu == "on"
 }
 
 test "finite monitor writes one line per interval without waiting in real time" {
@@ -23,6 +23,7 @@ test "finite monitor writes one line per interval without waiting in real time" 
             assert row.contains("  |  RAM  ")
             assert row.contains("  |  Logical CPUs  ")
             assert row.contains("  |  SysMon virtual  ")
+            assert row.contains("  |  GPU ")
             assert row.contains("  |  Disk ")
             assert row.contains("  |  Network ")
             assert row.contains("  |  Processes  ") && row.contains("  by CPU  |  PID ")
@@ -115,5 +116,17 @@ test "logical CPU CLI validates the mode and preserves the previous output with 
         for arg in ["--cores", "all", "-n", "1"] { std.sys.Env.Test.push_arg(arg) }
         assert main() == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains("  |  Logical CPUs  ")
+    }
+}
+
+test "GPU CLI rejects invalid modes and off leaves the rest of the monitor running" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test } {
+        for arg in ["--gpu", "bad", "-n", "1"] { std.sys.Env.Test.push_arg(arg) }
+        assert main() == 2 && std.sys.Clock.Test.reading() == 0
+        std.sys.Env.Test.clear_args()
+        for arg in ["--gpu", "off", "-n", "1"] { std.sys.Env.Test.push_arg(arg) }
+        assert main() == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert !out.contains("  |  GPU ") && out.contains("  |  Logical CPUs  ") && out.contains("  |  Processes  ")
     }
 }

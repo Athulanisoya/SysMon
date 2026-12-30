@@ -1,8 +1,8 @@
 # SysMon for Windows
 
-**Phase 3B · Per-core CPU and system monitoring**
+**Phase 3C · GPU and system monitoring**
 
-SysMon shows overall and per-logical-processor CPU usage, memory, disks, network traffic and the five busiest Windows processes. It refreshes once per second by default. Use `--sort memory` to find the largest working sets. The program uses Blood and Windows APIs directly, with no external packages, native shims, worker threads or data files.
+SysMon shows overall and per-logical-processor CPU usage, memory, GPU load and memory, available GPU temperatures, disks, network traffic and the five busiest Windows processes. It refreshes once per second by default. Use `--sort memory` to find the largest working sets. The program uses Blood and Windows APIs directly, with no external packages, native shims, worker threads or data files.
 
 ## Run the monitor
 
@@ -12,7 +12,7 @@ From the project root in PowerShell, run the built executable. Press **Ctrl+C** 
 .\build\SysMon.exe
 ```
 
-On a Windows terminal with virtual terminal processing enabled, memory, disk and cumulative network counts appear immediately. CPU percentages and network speeds appear after one interval. Use at least 80 columns. The process list fits the space below the system metrics using [the current console window height](https://learn.microsoft.com/en-us/windows/console/getconsolescreenbufferinfo). Enlarge the terminal or pipe the output to see more rows.
+On a Windows terminal with virtual terminal processing enabled, memory, available GPU sensors and memory counts, disk space and cumulative network counts appear immediately. CPU and GPU percentages and network speeds appear after one interval. Use at least 80 columns. The process list fits the space below the system metrics using [the current console window height](https://learn.microsoft.com/en-us/windows/console/getconsolescreenbufferinfo). Enlarge the terminal or pipe the output to see more rows.
 
 ```text
 SysMon  |  PID 30760  |  250 ms  |  CPU window 60  |  Ctrl+C to stop
@@ -20,6 +20,7 @@ CPU  [####----------------]  18.8%    Avg  18.8%    Peak  18.8%
 Logical CPUs  0= 50.0%  1= 12.5%  2=  0.0%  3= 12.5%
 RAM  [############--------]  61.2%   Used 14.34/23.43 GiB   Avail 9.10 GiB
 SysMon virtual  131067.918 GiB available / 131072.000 GiB total
+GPU 0 Example Graphics  47.5%  52.3°C  D 2.25/8.00 S 0.18/12.00 GiB
 Disk C: System [####----]  49.5%  Used 234.83/474.53 GiB  Avail 239.70 GiB
 Network  Ethernet  Download 2.00 MiB/s  Upload 64.00 KiB/s
          Received 384.00 MiB  Sent 16.00 MiB  Total 400.00 MiB
@@ -29,13 +30,14 @@ Processes  2 of 180  by CPU
       9056    3.1%    0.5%      120.0         95.0  Active   Editor.exe
 ```
 
-This illustrative example uses `--cores all --interval-ms 250 --top 2` on a four-logical-processor system. CPU average and peak cover the last 60 overall intervals. RAM and disk figures show used / total and available space. Each value is rounded independently, so displayed parts can differ from the displayed total by 0.01 GiB.
+This illustrative example uses `--cores all --interval-ms 250 --top 2` on a four-logical-processor system. CPU average and peak cover the last 60 overall intervals. GPU memory shows dedicated (D) and shared (S) usage / capacity in GiB. RAM and disk figures show used / total and available space. Each value is rounded independently, so displayed parts can differ from the displayed total by 0.01 GiB.
 
 | Option | Meaning |
 | --- | --- |
 | `-i`, `--interval-ms` | Milliseconds between samples, from 100 to 60000 inclusive. Default 1000. |
 | `-n`, `--count` | Stop after a positive number of intervals. Omit for continuous monitoring. The baseline is excluded. Missing intervals count toward the limit. |
-| `--cores` | `auto` (default) fits the grid to the terminal and shows the busiest logical processor if space is tight. `all` shows every logical processor, scrolling if necessary. `off` skips the query and restores the previous output. |
+| `--cores` | `auto` (default) fits the grid to the terminal and shows the busiest logical processor if space is tight. `all` shows every logical processor, scrolling if necessary. `off` skips the logical processor query. |
+| `--gpu` | `on` (default) includes [GPU monitoring](#gpu-monitoring). `off` skips the adapter and performance queries. |
 | `-t`, `--top` | Maximum process rows per interval. Default 5. Use 0 to disable process collection. |
 | `-s`, `--sort` | Rank by `cpu` (default) or `memory` (working set), largest first. |
 | `-h`, `--help` | Show all options and exit. |
@@ -44,6 +46,7 @@ This illustrative example uses `--cores all --interval-ms 250 --top 2` on a four
 .\build\SysMon.exe --cores all --interval-ms 1000 --count 5
 .\build\SysMon.exe --cores all --interval-ms 250 --count 8 --top 2
 .\build\SysMon.exe --cores off --count 3
+.\build\SysMon.exe --gpu off --count 3
 .\build\SysMon.exe --sort memory --top 10
 .\build\SysMon.exe -i 1000 -n 5 -s cpu -t 20 | ForEach-Object { $_ }
 .\build\SysMon.exe --top 0 --count 3
@@ -61,7 +64,7 @@ Use PowerShell 7 beside [package.blood](package.blood). If a terminal predates t
 $env:Path = "$env:LOCALAPPDATA\Programs\Blood-0.0.26\bin;$env:ProgramFiles\LLVM\bin;$env:Path"
 ```
 
-The following commands stop on the first failed build step. Expect 79 tests per suite, 1,024 generated cases each for overall CPU, logical CPU, RAM, disk, network and process properties, a successful check and three combined readings. Lint exits successfully with one advisory about the size of the native network row. The network section explains why.
+The following commands stop on the first failed build step. Expect 96 tests per suite, 1,024 generated cases each for overall CPU, logical CPU, GPU, RAM, disk, network and process properties, a successful check and three combined readings. Lint exits successfully with one advisory about the size of the native network row. The network section explains why.
 
 ```powershell
 New-Item -ItemType Directory -Force -Path .\build | Out-Null
@@ -77,6 +80,39 @@ blood test &&
 ```
 
 For a quick iteration, run `blood test` and `blood run -- --interval-ms 250 --count 6`. Use `blood test --list` to see the individual tests.
+
+## GPU monitoring
+
+Phase 3C adds one row per hardware graphics processor to each refresh. Read the row from left to right as adapter index and name, busiest engine utilization, temperature, **D** for dedicated memory and **S** for shared memory. Both memory pairs show **used / capacity** in GiB. A shared limit describes system RAM the GPU can use. Adding the shared limits across adapters would count the same memory more than once.
+
+```text
+GPU 0 Example Graphics  47.5%  52.3°C  D 2.25/8.00 S 0.18/12.00 GiB
+GPU 1 Integrated GPU  0.0%  N/A  D 0.00/0.13 S 1.02/12.00 GiB
+```
+
+The second GPU has a valid idle measurement and no temperature reading. An unsupported field stays `N/A` even when the rest of the row works. To see full adapter names, the Windows locally unique identifier (LUID) and physical index, pipe the output. The display index follows enumeration order and may differ from Task Manager. Use the LUID and physical index to compare counters during the same boot.
+
+```powershell
+.\build\SysMon.exe --gpu on --interval-ms 1000 --count 5 |
+    ForEach-Object { $_ -split '  \|  ' | Where-Object { $_ -like 'GPU *' } }
+```
+
+### Reading Windows graphics data
+
+1. **Identify hardware.** [D3DKMTEnumAdapters](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/nf-d3dkmthk-d3dkmtenumadapters) returns adapter handles. [D3DKMTQueryAdapterInfo](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/nf-d3dkmthk-d3dkmtqueryadapterinfo) supplies driver flags, the name, memory segment sizes, physical count and optional sensor data. SysMon includes hardware renderers and skips software and compute-only devices. Matching both halves of the LUID and the physical index prevents unrelated counter instances from appearing as additional GPUs. The SDK enumeration structure has 16 slots. SysMon accepts 1–32 physical members per adapter. For linked GPUs it leaves per-member capacities unknown because the segment sizes apply to the entire adapter.
+2. **Collect counters together.** One Performance Data Helper (PDH) query uses [English counter paths](https://learn.microsoft.com/en-us/windows/win32/api/pdh/nf-pdh-pdhaddenglishcounterw) and [wildcard arrays](https://learn.microsoft.com/en-us/windows/win32/api/pdh/nf-pdh-pdhgetrawcounterarrayw) for `\GPU Engine(*)\Utilization Percentage` and the `Dedicated Usage` and `Shared Usage` counters under `\GPU Adapter Memory(*)`. Memory usage is an instantaneous byte count. Dedicated capacity combines dedicated video and dedicated system memory. Availability depends on the graphics driver and access to performance counters.
+3. **Calculate load.** For each matching process and engine instance, compute `100 × Δrunning / Δtimestamp` with the two raw 100 ns counters. The requested sleep interval never enters the calculation. Sum process contributions to the same hardware engine, cap at 100% and display the busiest engine per GPU, following [Microsoft's Task Manager explanation](https://devblogs.microsoft.com/directx/gpus-in-the-task-manager/). For example, two processes using 20% and 30% of one engine and a separate copy engine at 40% yield a GPU load of 50%. Parallel engines can run at the same time.
+4. **Handle gaps.** New instances need two readings. Stale timestamps, decreasing counters and invalid PDH entries contribute no percentage. A GPU with no valid pair shows `N/A`. Only the previous snapshot is retained, so a missed collection breaks the interval. Activity by short-lived processes can be missed. A PDH failure leaves adapter details and valid sensors visible. Subsequent intervals retry.
+5. **Check each sensor.** [D3DKMT_ADAPTER_PERFDATA](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ns-d3dkmthk-_d3dkmt_adapter_perfdata) reports tenths of a degree Celsius when supported. SysMon treats zero and readings above 200°C as unavailable. It uses no vendor SDK or background utility. Use `--gpu off` to skip all GPU polling, including on laptops where querying a discrete adapter can affect power use.
+
+On a short terminal, SysMon can fit zero-traffic network interfaces on one line to leave room for a process. If the system rows and one process still cannot fit, it prints scrolling frames. Piped output keeps all network counts and full GPU labels.
+
+### Blood concepts in the GPU collector
+
+- **Services and layout.** `extern service` declares the Windows functions. The `needs` clauses show which calls require those services and `std.Unsafe`. The manifest links `gdi32` and `pdh`. `@repr(C)` matches the SDK layout, including padding in the 48-byte x64 counter item. `adapter_field<T: std.Copy>` allocates a zeroed buffer sized for the requested record and copies the value out before freeing it.
+- **Borrowing and lifetime.** `mut query` lends the collector exclusive access to a reusable query and its bounded buffer. PDH owns the layout inside that buffer. SysMon copies the UTF-16 names before the next read. `std.text.split_views` borrows slices while parsing each name. `defer` frees temporary allocations and [closes the query](https://learn.microsoft.com/en-us/windows/win32/api/pdh/nf-pdh-pdhclosequery) on scope exit. Each successful enumeration also pairs every returned handle with [D3DKMTCloseAdapter](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/nf-d3dkmthk-d3dkmtcloseadapter).
+- **State and failures.** `move` transfers the current instance names into a `Map<str, GpuTime>` for the next interval. The calculation functions need no Windows service. `Result` carries an enumeration error, `GpuReport` distinguishes disabled, failed and ready, and `Option` keeps a missing temperature or byte count separate from a measured zero.
+- **Testing.** A `std.Tape` property varies cumulative counter offsets, elapsed time and busy time to check the formula and the 0–100% bounds. Synthetic frames cover reordering, linked GPUs, new processes, counter resets, partial errors and short terminals without requiring a specific graphics card.
 
 ## Per-core CPU monitoring
 
@@ -136,7 +172,7 @@ The denominator uses [GetActiveProcessorCount](https://learn.microsoft.com/en-us
 - **Native records and effects.** Blood passes `mut` records with `@repr(C)` to Win32. The x64 SDK and tests agree on 568 bytes for [PROCESSENTRY32W](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/ns-tlhelp32-processentry32w) and 80 bytes for the extended memory counters. `WindowsProcesses` and `std.sys.Clock` appear in the collector's `needs` clause. The process collector requires no raw pointer arithmetic, extra package or C shim.
 - **Ownership and cleanup.** Each successful open schedules [CloseHandle](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-closehandle) with `defer`. The process handle closes before the next row, and the snapshot closes when enumeration ends. `record_processes` consumes the vector with `move`, borrows the previous counters through `get_view`, and replaces the map with just this sample's valid timings. The renderer borrows the sorted rows.
 - **Missing data and tests.** `Option` keeps a missing CPU percentage distinct from 0%. `ProcessReport` distinguishes disabled collection, a failed snapshot and a complete list with potentially partial rows. Sorting and percentage calculations are independent of Windows. Generated tests verify CPU bounds and the effect of doubling logical processor capacity.
-- **Scheduling.** Process reads follow the disk measurements in the same sampling loop. Separate per-process timestamps account for differences in enumeration order and duration. Short-lived processes can fall entirely between snapshots. The `--top` setting limits rendering, and `--top 0` also avoids the cost of enumeration.
+- **Scheduling.** Process reads follow the disk and GPU measurements in the same sampling loop. Separate per-process timestamps account for differences in enumeration order and duration. Short-lived processes can fall entirely between snapshots. The `--top` setting limits rendering, and `--top 0` also avoids the cost of enumeration.
 
 ## How network monitoring works
 
@@ -206,7 +242,7 @@ For example, a kernel delta of 80 ticks, a user delta of 20 and an idle delta of
 
 - **Scope.** On machines with up to 64 logical processors, Windows sums their times. Above 64, the API covers the calling thread's primary processor group. SysMon checks [the active group count](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getactiveprocessorgroupcount) at startup and warns on stderr if multiple groups are active.
 - **Missing readings.** When the API returns zero, the collector immediately obtains [the Windows error code](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-getlasterror). The next successful read establishes a fresh baseline. The sampler rejects backwards counters, inconsistent idle time, a zero total or an overflowing sum. Invalid intervals consume a history slot and are excluded from the mean and peak.
-- **Timing.** The loop timestamps CPU, RAM, the network table, each drive and each successful process time read separately with Blood's monotonic clock. CPU utilization and network rates cover their own preceding intervals. Memory and disk readings describe their respective calls. The loop sleeps for the requested interval minus the time spent since the CPU read. If output takes longer than the requested interval, the loop takes one fresh reading and resumes from that time. The in-memory history is a count-based window. The average is the arithmetic mean of valid percentages, with equal weight per sample.
+- **Timing.** The loop timestamps CPU, RAM, the network table, each drive, the GPU snapshot and each successful process time read separately with Blood's monotonic clock. CPU utilization and network rates cover their own preceding intervals. Memory and disk readings describe their respective calls. The loop sleeps for the requested interval minus the time spent since the CPU read. If output takes longer than the requested interval, the loop takes one fresh reading and resumes from that time. The in-memory history is a count-based window. The average is the arithmetic mean of valid percentages, with equal weight per sample.
 
 ## Source and Blood concepts
 
@@ -231,22 +267,32 @@ All files share `namespace sysmon`. Sibling `*_tests.blood` files are omitted fr
 | [src/platform/windows/cores_windows.blood](src/platform/windows/cores_windows.blood) | Resolve the Windows API and validate one record per logical processor. | [SDK layout and live array](src/platform/windows/cores_windows_tests.blood) |
 | [src/core/cores.blood](src/core/cores.blood) | Pair successive samples, handle changes in processor count and calculate percentages. | [Missing slots, count changes, recovery and generated properties](src/core/cores_tests.blood) |
 | [src/ui/cores.blood](src/ui/cores.blood) | Format the grid, compact summary and plain output. | [Grid width, short terminals and failures](src/ui/cores_tests.blood) |
-| [src/core/sampler.blood](src/core/sampler.blood) | Coordinate all six collectors, advance the baselines and summarize bounded CPU history. | [Gaps, eviction and scheduling](src/core/sampler_tests.blood) |
+| [src/platform/windows/gpu_windows.blood](src/platform/windows/gpu_windows.blood) | Read adapter identity, memory capacities and optional temperature. | [SDK sizes, filtering and sensors](src/platform/windows/gpu_windows_tests.blood) |
+| [src/platform/windows/gpu_counters.blood](src/platform/windows/gpu_counters.blood) | Query Windows GPU engine and memory counters and parse instance names. | [Queries, IDs and malformed names](src/platform/windows/gpu_counters_tests.blood) |
+| [src/core/gpu.blood](src/core/gpu.blood) | Match engine snapshots, group by processor and engine, and pair memory readings. | [Load properties, concurrency and errors](src/core/gpu_tests.blood) |
+| [src/ui/gpu.blood](src/ui/gpu.blood) | Render live and piped GPU readings. | [Labels, missing values and compact frames](src/ui/gpu_tests.blood) |
+| [src/core/sampler.blood](src/core/sampler.blood) | Coordinate all seven collectors, advance the baselines and summarize bounded CPU history. | [Gaps, eviction and scheduling](src/core/sampler_tests.blood) |
 | [src/ui/console.blood](src/ui/console.blood) and [Windows console detection](src/platform/windows/console_windows.blood) | Render the meters, physical counts and process address space, or fall back to plain lines. | [Formatting and missing data](src/ui/console_tests.blood) |
 
 **Ownership and borrowing.** The Windows memory collector owns a fresh buffer. `WindowsMemory.status(mut buffer)` borrows it exclusively for the duration of the call. The returned snapshot contains numbers, so it retains no reference to that buffer. The combined `SystemSample` moves as a single value. The sampler owns its CPU history, which `cpu_stats` borrows for reading.
 
-**Typed effects and failure handling.** `needs` makes each function's dependencies visible. `main` supplies `WindowsCpu`, `WindowsCores`, `WindowsMemory`, `WindowsDisk`, `WindowsNetwork`, `WindowsProcesses`, `WindowsConsole` and `std.Unsafe` through `provide`. The math functions require no OS access. `MemoryReading` distinguishes a valid snapshot, a failed call with a Windows error code and invalid counts. CPU uses `Result` for OS errors and `Option` for invalid intervals. Output errors propagate with `fails { std.sys.IoError }` and `?`.
+**Typed effects and failure handling.** `needs` makes each function's dependencies visible. `main` supplies `WindowsCpu`, `WindowsCores`, `WindowsMemory`, `WindowsDisk`, `WindowsNetwork`, `WindowsProcesses`, `WindowsGpu`, `WindowsGpuCounters`, `WindowsConsole` and `std.Unsafe` through `provide`. The math functions require no OS access. `MemoryReading` distinguishes a valid snapshot, a failed call with a Windows error code and invalid counts. CPU uses `Result` for OS errors and `Option` for invalid intervals. Output errors propagate with `fails { std.sys.IoError }` and `?`.
 
 **Disk ownership and effects.** The collector borrows a NUL-terminated UTF-16 root, such as `C:\`, for each Win32 call. The `@ptr` annotation passes the slice as a pointer without an extra length argument. Windows fills three distinct `mut u64` outputs. The owning `Vec<DiskVolume>` moves into the combined sample. The renderer borrows that list. A discovery error is represented by `Result`, while `DiskReading` separates valid capacity, an individual API failure and inconsistent measurements. Labels use `Option<str>` independently of capacity.
 
-**Native interoperability.** The [manifest](package.blood) lists 27 Win32 symbols and the `@indirect` capability. Blood's [FFI](https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/ffi.md) passes a mutable `@repr(C)` structure as a pointer. `MemoryStatusEx` contains two `u32` and seven `u64` fields in SDK order. Even the unused commit and reserved fields are needed for correct offsets and buffer size. `std.mem.size_of<MemoryStatusEx>()` supplies `dwLength`. Tests verify a size of 64 bytes and alignment of 8 on x64.
+**Native interoperability.** The [manifest](package.blood) lists 37 Win32 symbols and the `@indirect` capability. Blood's [FFI](https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/ffi.md) passes a mutable `@repr(C)` structure as a pointer. `MemoryStatusEx` contains two `u32` and seven `u64` fields in SDK order. Even the unused commit and reserved fields are needed for correct offsets and buffer size. `std.mem.size_of<MemoryStatusEx>()` supplies `dwLength`. Tests verify a size of 64 bytes and alignment of 8 on x64.
 
 **Console output.** [GetStdHandle](https://learn.microsoft.com/en-us/windows/console/getstdhandle) and [GetConsoleMode](https://learn.microsoft.com/en-us/windows/console/getconsolemode) check for existing cursor-control support without altering terminal settings. [The interoperability test](src/platform/windows/interop_tests.blood) compares `GetCurrentProcessId` with Blood's PID wrapper.
 
-**Testing.** `std.Tape` generates counter components and byte counts. Properties check CPU bounds and reconstructed busy time, RAM and disk bounds, quota handling and exact conservation of bytes. The network property verifies nonnegative rates and checks that doubling the elapsed time halves both rates for the same counter deltas. `Clock.Test` simulates refresh intervals and separate acquisition times. `Stdio.Capture` checks the terminal and plain-text formats, including partial failures. Run `blood guide testing`, `blood guide effects` and `blood guide ffi` for the pinned compiler's rules.
+**Testing.** `std.Tape` generates counter components and byte counts. Properties check GPU load under changing timer offsets, CPU bounds and reconstructed busy time, RAM and disk bounds, quota handling and exact conservation of bytes. The network property verifies nonnegative rates and checks that doubling the elapsed time halves both rates for the same counter deltas. `Clock.Test` simulates refresh intervals and separate acquisition times. `Stdio.Capture` checks the terminal and plain-text formats, including partial failures. Run `blood guide testing`, `blood guide effects` and `blood guide ffi` for the pinned compiler's rules.
 
 ## Live validation
+
+### GPU checks
+
+On a Windows 11 x64 system with integrated and discrete graphics, SysMon reported two hardware GPUs. In four one-second intervals, an independent Windows `PerformanceCounterCategory` reader sampled `GPU Engine` and `GPU Adapter Memory`. It matched instances by LUID and physical index and used `CounterSample.Calculate` for each engine/process pair. All 16 memory comparisons matched at the displayed precision. Across eight load comparisons the maximum difference was 4.0 percentage points. The sampling windows started and ended at slightly different times. The discrete sensor read 52.9°C and a subsequent NVIDIA utility reading was 52.91°C. The integrated GPU returned no usable temperature.
+
+At a requested 100 ms interval, 60 combined frames took 6.80 seconds including startup. Both GPUs returned utilization and memory data on every frame. After warm-up the process handle count stayed at 100 and private memory measured 7.71 MiB at frames 4 and 58. A further 12 frames with `--gpu off` retained the other metrics. In a restricted session PDH returned `PDH_NO_DATA`. The monitor continued showing names, capacities, available temperature and other system readings. These observations describe one machine and workload.
 
 ### Logical processor checks
 
@@ -354,10 +400,10 @@ Inspect the native file with LLVM.
 
 ```powershell
 llvm-readobj --file-headers --coff-imports .\build\SysMon.exe |
-    Select-String 'Machine:|Subsystem:|KERNEL32.dll|GetSystemTimes|GlobalMemoryStatusEx|GetLastError|GetActiveProcessorGroupCount|GetConsoleMode|GetStdHandle|GetLogicalDrives|GetDiskFreeSpaceExW|GetDriveTypeW|GetVolumeInformationW|ThreadErrorMode|IPHLPAPI.dll|GetIfTable2|FreeMibTable|CreateToolhelp32Snapshot|Process32FirstW|Process32NextW|OpenProcess|GetProcessTimes|K32GetProcessMemoryInfo|GetExitCodeProcess|GetActiveProcessorCount|CloseHandle|GetConsoleScreenBufferInfo|GetModuleHandleW|GetProcAddress'
+    Select-String 'Machine:|Subsystem:|KERNEL32.dll|GetSystemTimes|GlobalMemoryStatusEx|GetLastError|GetActiveProcessorGroupCount|GetConsoleMode|GetStdHandle|GetLogicalDrives|GetDiskFreeSpaceExW|GetDriveTypeW|GetVolumeInformationW|ThreadErrorMode|IPHLPAPI.dll|GetIfTable2|FreeMibTable|CreateToolhelp32Snapshot|Process32FirstW|Process32NextW|OpenProcess|GetProcessTimes|K32GetProcessMemoryInfo|GetExitCodeProcess|GetActiveProcessorCount|CloseHandle|GetConsoleScreenBufferInfo|GetModuleHandleW|GetProcAddress|D3DKMT|LocalAlloc|LocalFree|Pdh'
 ```
 
-The verified executable reports AMD64 and the Windows console subsystem. The imports include the runtime lookup functions. The native processor query is resolved at startup when enabled. This build covers overall CPU, logical processors, memory, disk capacity, network traffic and processes. GPU monitoring, persistent storage and the GUI remain outside this phase.
+The verified executable reports AMD64 and the Windows console subsystem. The imports include the runtime lookup functions. The native processor query is resolved at startup when enabled. This build covers overall CPU, logical processors, memory, GPUs, disk capacity, network traffic and processes. Persistent storage and the GUI remain outside this phase.
 
 ## Requirements
 
@@ -371,7 +417,7 @@ Blood is pre-alpha. Its [Windows guide](https://github.com/anomalyco/blood/blob/
 | [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio-2022) | Desktop development with C++, x64 MSVC tools, Windows 10 or 11 SDK | Build Tools 2022, MSVC 14.44.35207, SDK 10.0.26100.0 |
 | Shell | PowerShell 7 for these commands | 7.7.0 |
 
-The SDK supplies the Windows and UCRT import libraries. Blood uses LLVM and the MSVC toolchain to produce a native console executable. The built file imports `KERNEL32.dll`, `IPHLPAPI.dll`, Windows runtime libraries and `VCRUNTIME140.dll`. If a destination machine lacks the latter, install Microsoft's [x64 Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). The executable was tested on this Windows 11 machine. Windows 10 and older CPUs remain untested.
+The SDK supplies the Windows and UCRT import libraries. Blood uses LLVM and the MSVC toolchain to produce a native console executable. The built file imports `KERNEL32.dll`, `IPHLPAPI.dll`, `GDI32.dll`, `pdh.dll`, Windows runtime libraries and `VCRUNTIME140.dll`. If a destination machine lacks the latter, install Microsoft's [x64 Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). The executable was tested on this Windows 11 machine. Windows 10 and older CPUs remain untested.
 
 ### Install on a fresh machine
 

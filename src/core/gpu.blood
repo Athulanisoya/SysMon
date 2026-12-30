@@ -1,0 +1,112 @@
+namespace sysmon
+
+@derive(Copy, Eq)
+priv struct GpuId {
+    luid: u64
+    physical: u32
+}
+
+@derive(Copy)
+priv struct GpuCapacity {
+    dedicated: u64
+    shared: u64
+}
+
+priv struct GpuAdapter {
+    id: GpuId
+    name: str
+    capacity: Option<GpuCapacity>
+    temperature: Option<f64>
+}
+
+@derive(Copy)
+priv struct GpuTime {
+    running: u64
+    at: u64
+}
+
+priv struct GpuEngine {
+    instance: str
+    id: GpuId
+    node: u32
+    time: GpuTime
+}
+
+@derive(Copy)
+priv struct GpuBytes {
+    id: GpuId
+    bytes: u64
+}
+
+priv struct GpuCounters {
+    engines: Vec<GpuEngine>
+    dedicated: Vec<GpuBytes>
+    shared: Vec<GpuBytes>
+    error: Option<u32> = .None
+}
+
+priv struct GpuReading {
+    adapter: GpuAdapter
+    percent: Option<f64>
+    dedicated: Option<u64>
+    shared: Option<u64>
+}
+
+priv enum GpuReport {
+    Disabled
+    Failed(i32)
+    Ready { rows: Vec<GpuReading>, counter_error: Option<u32> }
+}
+
+priv fn engine_percent(before: GpuTime, after: GpuTime) -> Option<f64> {
+    if after.at <= before.at || after.running < before.running { return .None }
+    // GPU Engine's Timer100Ns numerator and timestamp have the same units.
+    let busy = after.running - before.running
+    let elapsed = after.at - before.at
+    if busy >= elapsed { return .Some(100.0) }
+    .Some(100.0 * (busy.to_f64() / elapsed.to_f64()))
+}
+
+// Each engine can be shared by processes. Engines themselves can work in
+// parallel, so report the busiest engine instead of summing the whole GPU.
+priv fn busiest_engine(id: GpuId, engines: [GpuEngine], previous: Map<str, GpuTime>) -> Option<f64> {
+    let totals: Map<u32, f64> = Map.new()
+    let peak = -1.0
+    for entry in engines {
+        if entry.id != id { continue }
+        if previous.get_view_str(entry.instance) is .Some(before) && engine_percent(before, entry.time) is .Some(load) {
+            let sum = (totals.get_cloned(entry.node) ?? 0.0) + load
+            if sum >= 100.0 { return .Some(100.0) }
+            totals.insert(entry.node, sum)
+            if sum > peak { peak = sum }
+        }
+    }
+    if peak < 0.0 { return .None }
+    .Some(peak)
+}
+
+priv fn gpu_bytes(id: GpuId, values: [GpuBytes]) -> Option<u64> {
+    for item in values {
+        if item.id == id { return .Some(item.bytes) }
+    }
+    .None
+}
+
+priv fn record_gpus(mut previous: Map<str, GpuTime>, move adapters: Vec<GpuAdapter>,
+    move counters: GpuCounters) -> GpuReport {
+    let rows: Vec<GpuReading> = []
+    for adapter in move adapters {
+        let id = adapter.id
+        let percent = busiest_engine(id, counters.engines, previous)
+        let dedicated = gpu_bytes(id, counters.dedicated)
+        let shared = gpu_bytes(id, counters.shared)
+        rows.push(GpuReading { adapter, percent, dedicated, shared })
+    }
+    // Only the immediately preceding snapshot supplies a valid baseline.
+    let next = Map.with_capacity<str, GpuTime>(counters.engines.len())
+    for entry in move counters.engines {
+        next.insert(move entry.instance, entry.time)
+    }
+    previous = move next
+    .Ready { rows, counter_error: counters.error }
+}
