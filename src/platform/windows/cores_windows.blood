@@ -1,0 +1,57 @@
+namespace sysmon
+
+// winternl.h SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION on Windows x64.
+@repr(C)
+@derive(Copy)
+priv struct ProcessorPerformance {
+    idle: i64 = 0
+    kernel: i64 = 0
+    user: i64 = 0
+    reserved: [i64; 2] = [0; 2]
+    reserved2: u32 = 0
+}
+
+priv extern service WindowsCores {
+    fn module(@ptr name: [u16]) -> u64 = "GetModuleHandleW"
+    fn procedure(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn active_count(group: u16) -> u32 = "GetActiveProcessorCount"
+    fn last_error() -> u32 = "GetLastError"
+    @indirect fn query(address: u64, kind: u32, @ptr mut buffer: [ProcessorPerformance],
+        capacity: u32, mut written: u32) -> i32
+}
+
+priv struct CoreQuery {
+    address: u64 = 0
+    items: Vec<ProcessorPerformance>
+}
+
+priv fn processor_times(item: ProcessorPerformance) -> Option<CpuTimes> {
+    if item.idle < 0 || item.kernel < item.idle || item.user < 0 { return .None }
+    .Some(CpuTimes { idle: item.idle.to_u64(), kernel: item.kernel.to_u64(), user: item.user.to_u64() })
+}
+
+priv fn read_cores(mut query: CoreQuery) -> Result<Vec<Option<CpuTimes>>, CoreError> needs { WindowsCores } {
+    // Windows can change this API. Resolve only the fixed export of the
+    // already-loaded system module. GetModuleHandleW gives a borrowed handle.
+    if query.address == 0 {
+        let module = WindowsCores.module(std.sys.utf8_to_utf16_nul("ntdll.dll"))
+        if module == 0 { return .Err(.Unavailable(WindowsCores.last_error())) }
+        query.address = WindowsCores.procedure(module, c"NtQuerySystemInformation")
+        if query.address == 0 { return .Err(.Unavailable(WindowsCores.last_error())) }
+    }
+    let count = WindowsCores.active_count(std.u16.MAX).to_u64() // ALL_PROCESSOR_GROUPS
+    if count == 0 { return .Err(.Unavailable(WindowsCores.last_error())) }
+    let bytes = count * std.mem.size_of<ProcessorPerformance>()
+    if bytes > std.u32.MAX.to_u64() { return .Err(.SizeMismatch) }
+    if query.items.len() != count {
+        query.items = Vec.filled<ProcessorPerformance>(count, ProcessorPerformance {})
+    }
+    let written: u32 = 0
+    // SystemProcessorPerformanceInformation = 8. Never expose a partial array.
+    let status = WindowsCores.query(query.address, 8, mut query.items, bytes.to_u32(), mut written)
+    if status < 0 { return .Err(.QueryFailed(status)) }
+    if written.to_u64() != bytes { return .Err(.SizeMismatch) }
+    let samples = Vec.with_capacity<Option<CpuTimes>>(count)
+    for item in query.items { samples.push(processor_times(item)) }
+    .Ok(move samples)
+}

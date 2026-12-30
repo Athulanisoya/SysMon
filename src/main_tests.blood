@@ -5,6 +5,7 @@ test "default refresh is one second and the monitor runs continuously" {
     assert options.interval_ms == 1000
     assert options.count.is_none()
     assert options.top == 5 && options.sort == "cpu"
+    assert options.cores == "auto"
 }
 
 test "finite monitor writes one line per interval without waiting in real time" {
@@ -20,6 +21,7 @@ test "finite monitor writes one line per interval without waiting in real time" 
         assert output.lines().len() == 3
         for row in output.lines() {
             assert row.contains("  |  RAM  ")
+            assert row.contains("  |  Logical CPUs  ")
             assert row.contains("  |  SysMon virtual  ")
             assert row.contains("  |  Disk ")
             assert row.contains("  |  Network ")
@@ -96,5 +98,22 @@ test "process CLI skips collection with top zero and rejects invalid sorting or 
         assert main() == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("Network  ") && !out.contains("Processes  ")
+    }
+}
+
+test "logical CPU CLI validates the mode and preserves the previous output with off" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test } {
+        for arg in ["--cores", "bad", "-n", "1"] { std.sys.Env.Test.push_arg(arg) }
+        assert main() == 2 && std.sys.Clock.Test.reading() == 0
+        std.sys.Env.Test.clear_args()
+        for arg in ["--cores", "off", "-n", "1"] { std.sys.Env.Test.push_arg(arg) }
+        assert main() == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("CPU  ") && !out.contains("Logical CPUs") && out.contains("Processes  ")
+        std.sys.Env.Test.clear_args()
+        std.sys.Stdio.Capture.clear_stdout()
+        for arg in ["--cores", "all", "-n", "1"] { std.sys.Env.Test.push_arg(arg) }
+        assert main() == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("  |  Logical CPUs  ")
     }
 }

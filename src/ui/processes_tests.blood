@@ -48,11 +48,11 @@ test "process snapshot errors preserve other metrics and clear stale process row
     provide { std.sys.Stdio.Capture } {
         let report = ProcessReport.Ready { rows: [example_process(7)], top: 5, sort: .Memory }
         let live = Screen { live: true }
-        live.previous_rows = write_frame("CPU", .Invalid, .Ok([]), .Ok([]), report, live)?
+        live.previous_rows = write_frame("CPU", .Invalid, .Ok([]), .Ok([]), report, .Disabled, live)?
         assert live.previous_rows == 8
         std.sys.Stdio.Capture.clear_stdout()
         let memory = memory_reading(8, 4, 16, 10)
-        let count = write_frame("CPU  4.0%", memory, .Ok([test_volume()]), .Ok([]), .Failed(5), live)?
+        let count = write_frame("CPU  4.0%", memory, .Ok([test_volume()]), .Ok([]), .Failed(5), .Disabled, live)?
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert count == 6 && out.contains("[8A") && out.ends_with("[2A")
         assert out.contains("CPU  4.0%") && out.contains("RAM  [##########----------]  50.0%")

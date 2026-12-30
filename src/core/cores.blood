@@ -1,0 +1,38 @@
+namespace sysmon
+
+@derive(Copy)
+priv enum CoreError {
+    Unavailable(u32)
+    QueryFailed(i32)
+    SizeMismatch
+}
+
+priv enum CoreReport {
+    Disabled
+    Failed(CoreError)
+    Values(Vec<Option<f64>>)
+}
+
+// The position in the Windows array identifies the logical processor. A
+// changed processor count invalidates every position for one interval.
+priv fn record_cores(mut previous: Vec<Option<CpuTimes>>,
+    move snapshot: Result<Vec<Option<CpuTimes>>, CoreError>) -> CoreReport {
+    match move snapshot {
+        .Err(error) => {
+            previous.clear()
+            .Failed(error)
+        },
+        .Ok(current) => {
+            let values = Vec.with_capacity<Option<f64>>(current.len())
+            for i in 0..current.len() {
+                let value: Option<f64> = .None
+                if previous.len() == current.len() && previous[i] is .Some(before) && current[i] is .Some(after) {
+                    value = cpu_percent(before, after)
+                }
+                values.push(value)
+            }
+            previous = move current
+            .Values(move values)
+        },
+    }
+}

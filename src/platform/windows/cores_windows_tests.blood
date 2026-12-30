@@ -1,0 +1,30 @@
+namespace sysmon
+
+test "logical CPU records match the Windows x64 SDK" {
+    assert std.mem.size_of<ProcessorPerformance>() == 48
+    assert std.mem.align_of<ProcessorPerformance>() == 8
+    assert processor_times(ProcessorPerformance { idle: -1 }).is_none()
+    assert processor_times(ProcessorPerformance { kernel: -1 }).is_none()
+    assert processor_times(ProcessorPerformance { user: -1 }).is_none()
+    assert processor_times(ProcessorPerformance { idle: 4, kernel: 3 }).is_none()
+}
+
+test "logical CPU query returns one valid counter per active processor" {
+    provide { std.Unsafe } {
+        provide { WindowsCores } {
+            let query = CoreQuery { items: [] }
+            let first = read_cores(mut query)
+            let second = read_cores(mut query)
+            assert query.address != 0
+            assert first is .Ok(a) && !a.is_empty()
+            assert second is .Ok(b) && b.len() == query.items.len()
+            if first is .Ok(rows) {
+                let count = WindowsCores.active_count(std.u16.MAX)
+                assert rows.len() == count.to_u64()
+                for row in rows {
+                    assert row is .Some(t) && t.idle <= t.kernel
+                }
+            }
+        }
+    }
+}

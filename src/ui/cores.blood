@@ -1,0 +1,77 @@
+namespace sysmon
+
+priv fn core_summary(rows: [Option<f64>]) -> str {
+    let id: u64 = 0
+    let peak = -1.0
+    for i in 0..rows.len() {
+        if rows[i] is .Some(value) && value > peak {
+            id = i
+            peak = value
+        }
+    }
+    if peak < 0.0 { return "LPs ${rows.len()}  N/A" }
+    "Top LP $id=${percentage(peak)}"
+}
+
+// Each index identifies one Windows processor record. Reserve fixed-width
+// cells so a change from 0.0 to 100.0 cannot reflow the grid.
+priv fn core_grid(rows: [Option<f64>], live: bool, width: u64, columns: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let title = "Logical CPUs  "
+    let line = title.clone()
+    for i in 0..rows.len() {
+        let label = "$i"
+        let value = if rows[i] is .Some(p) { percentage(p) } else { "N/A" }
+        if live && i > 0 && i % columns == 0 {
+            lines.push(move line)
+            line = std.text.repeat(" ", title.len())
+        } else if i > 0 {
+            line.push("  ")
+        }
+        if live {
+            std.text.push_pad_start(mut line, label, width, std.text.Char(32))
+            line.push("=")
+            std.text.push_pad_start(mut line, value, 6, std.text.Char(32))
+        } else {
+            line.push("$label=$value")
+        }
+    }
+    lines.push(move line)
+    lines
+}
+
+priv fn cpu_section(move cpu: str, report: CoreReport, screen: Screen, reserved: u64) -> Vec<str> {
+    let details: Vec<str> = []
+    match report {
+        .Disabled => (),
+        .Failed(error) => {
+            let reason = match error {
+                .Unavailable(code) => "Windows error $code",
+                .QueryFailed(status) => "NTSTATUS $status",
+                .SizeMismatch => "Unexpected processor count or record size",
+            }
+            details.push("Logical CPUs  N/A    $reason")
+        },
+        .Values(rows) => {
+            // Each line has 65 cells after the title. Account for the two
+            // spaces between values, which are absent after the last one.
+            let last = if rows.is_empty() { 0 } else { rows.len() - 1 }
+            let width = "$last".len()
+            let columns = 67 / (width + 9)
+            let needed = (rows.len() + columns - 1) / columns
+            if screen.live && !screen.all_cores && screen.height > 0 && reserved + 1 + needed > screen.height {
+                let summary = core_summary(rows)
+                if cpu.len() + summary.len() + 2 <= 79 {
+                    cpu.push("  $summary")
+                } else {
+                    details.push("Logical CPUs  $summary")
+                }
+            } else {
+                details = core_grid(rows, screen.live, width, columns)
+            }
+        },
+    }
+    let lines = [move cpu]
+    lines.append_move(move details)
+    lines
+}

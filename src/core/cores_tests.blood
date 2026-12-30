@@ -1,0 +1,65 @@
+namespace sysmon
+
+priv fn core_ticks(idle: u64, kernel: u64, user: u64) -> Option<CpuTimes> {
+    .Some(CpuTimes { idle, kernel, user })
+}
+
+test "logical CPU intervals keep idle busy and partial measurements separate" {
+    let previous: Vec<Option<CpuTimes>> = []
+    let zero = core_ticks(0, 0, 0)
+    let first = record_cores(mut previous, .Ok([zero, zero, zero]))
+    assert first is .Values(a) && a.len() == 3 && a[0].is_none() && a[1].is_none() && a[2].is_none()
+    let next = record_cores(mut previous, .Ok([core_ticks(8, 8, 0), core_ticks(0, 2, 6), core_ticks(6, 7, 1)]))
+    assert next is .Values(b) && b[0] == .Some(0.0) && b[1] == .Some(100.0) && b[2] == .Some(25.0)
+}
+
+test "logical CPU intervals isolate missing stalled and reset counters and recover" {
+    let start = core_ticks(2, 6, 2)
+    let previous: Vec<Option<CpuTimes>> = [start, start, start, start]
+    let partial = record_cores(mut previous, .Ok([.None, start, core_ticks(1, 2, 0), core_ticks(4, 8, 4)]))
+    assert partial is .Values(a) && a[0].is_none() && a[1].is_none() && a[2].is_none() && a[3] == .Some(50.0)
+    let now = core_ticks(3, 8, 4)
+    let retry = record_cores(mut previous, .Ok([now, now, core_ticks(1, 2, 1), core_ticks(4, 8, 5)]))
+    assert retry is .Values(b) && b[0].is_none() && b[1] == .Some(75.0) && b[2] == .Some(100.0)
+    let recovered = record_cores(mut previous, .Ok([core_ticks(4, 9, 4), now, now, now]))
+    assert recovered is .Values(c) && c[0] == .Some(0.0)
+}
+
+test "logical CPU count changes and failed queries reset the entire baseline" {
+    let previous: Vec<Option<CpuTimes>> = [core_ticks(1, 1, 1)]
+    let now = core_ticks(2, 2, 2)
+    let added = record_cores(mut previous, .Ok([now, now]))
+    assert added is .Values(a) && a.len() == 2 && a[0].is_none() && a[1].is_none()
+    let removed = record_cores(mut previous, .Ok([core_ticks(3, 3, 3)]))
+    assert removed is .Values(b) && b.len() == 1 && b[0].is_none()
+    let failure = record_cores(mut previous, .Err(.SizeMismatch))
+    assert failure is .Failed(.SizeMismatch) && previous.is_empty()
+    let retry = record_cores(mut previous, .Ok([core_ticks(4, 4, 4)]))
+    assert retry is .Values(c) && c[0].is_none()
+}
+
+test "logical CPU percentage is bounded across independent processor intervals" (seed: u64, mut t: std.Tape) {
+    let count = t.uint_span(1, 128)
+    let previous: Vec<Option<CpuTimes>> = []
+    let current: Vec<Option<CpuTimes>> = []
+    let expected: Vec<f64> = []
+    for _ in 0..count {
+        let total = t.uint_span(1, 1_000_000)
+        let idle = t.uint_span(0, total)
+        let kernel = t.uint_span(idle, total)
+        let offset = t.uint_span(0, std.u64.MAX - total)
+        previous.push(core_ticks(offset, offset, 0))
+        current.push(core_ticks(offset + idle, offset + kernel, total - kernel))
+        expected.push(100.0 - 100.0 * idle.to_f64() / total.to_f64())
+    }
+    let report = record_cores(mut previous, .Ok(move current))
+    assert report is .Values(v) && v.len() == count
+    if report is .Values(rows) {
+        for i in 0..count {
+            let actual = rows[i] ?? -1.0
+            assert actual >= 0.0 && actual <= 100.0
+            let error = actual - expected[i]
+            assert error > -0.000001 && error < 0.000001
+        }
+    }
+}

@@ -74,30 +74,47 @@ priv fn memory_lines(reading: MemoryReading, live: bool) -> (str, str) {
 @derive(Copy)
 priv struct Screen {
     live: bool
+    all_cores: bool = false
     height: u64 = 0
     previous_rows: u64 = 0
 }
 
 priv fn write_frame(move cpu: str, memory: MemoryReading, disks: Result<Vec<DiskVolume>, u32>,
-    network: Result<Vec<NetworkReading>, u32>, processes: ProcessReport, screen: Screen)
+    network: Result<Vec<NetworkReading>, u32>, processes: ProcessReport, cores: CoreReport, screen: Screen)
     -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let live = screen.live
     let previous_rows = screen.previous_rows
     let (ram, address) = memory_lines(memory, live)
-    let lines: Vec<str> = []
-    lines.push(move cpu)
-    lines.push(move ram)
-    lines.push(move address)
-    append_disks(mut lines, disks, live)
-    append_network(mut lines, network, live)
-    append_processes(mut lines, processes, screen)
+    let system: Vec<str> = []
+    system.push(move ram)
+    system.push(move address)
+    append_disks(mut system, disks, live)
+    append_network(mut system, network, live)
+    // Leave room for the app title, cursor and at least one process when possible.
+    let reserved = system.len() + 2 + (if processes is .Disabled { 0 } else { 3 })
+    let lines = cpu_section(move cpu, cores, screen, reserved)
+    lines.append_move(move system)
+    let process_screen = screen
+    if screen.live && screen.all_cores && screen.height > 0 && lines.len() + 5 > screen.height {
+        // When the full grid leaves no room for even one process, let the
+        // complete frame scroll with the requested process limit.
+        process_screen.height = 0
+    }
+    append_processes(mut lines, processes, process_screen)
     if !live {
         let row = std.text.join(lines, "  |  ")
         std.sys.Stdio.write_out("$row\n")?
         return 0
     }
 
-    // Return to the start of the previous frame, including any drives or interfaces since removed.
+    // An explicitly requested full grid can be taller than the console.
+    // Scroll entire frames in that case instead of moving above the window.
+    if screen.height > 0 && (lines.len() + 2 > screen.height || previous_rows + 2 > screen.height) {
+        std.sys.Stdio.write_out("${std.text.join(lines, "\n")}\n\n")?
+        return 0
+    }
+
+    // Return to the start of the previous frame, including any rows since removed.
     let esc = ""
     std.text.push_char(mut esc, std.text.Char(27))
     let frame = ""

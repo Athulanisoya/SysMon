@@ -1,6 +1,6 @@
 namespace sysmon
 
-/// Watch CPU, memory, disks, network traffic and the busiest Windows processes.
+/// Watch CPU and logical processors, memory, disks, network traffic and processes.
 @derive(cli.Command)
 @cli.Command(name: "SysMon", version: "0.1.0")
 priv struct Options {
@@ -12,10 +12,12 @@ priv struct Options {
     top: u64
     @cli.Command(short: "s", default: "cpu", help: "Sort processes by cpu or memory (working set)")
     sort: str
+    @cli.Command(default: "auto", help: "Logical CPU detail: auto (fit terminal), all or off")
+    cores: str
 }
 
 priv fn monitor(options: Options, sort: ProcessSort)
-    needs { WindowsCpu, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses,
+    needs { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses,
         WindowsConsole, std.Unsafe, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError } {
     let interval_ns = options.interval_ms * 1_000_000
@@ -23,7 +25,7 @@ priv fn monitor(options: Options, sort: ProcessSort)
     let interactive = std.sys.Stdio.is_tty(1)
     let redraw = interactive && supports_redraw()
     if WindowsCpu.group_count() > 1 {
-        std.sys.Stdio.eprintln("Multiple processor groups detected. CPU covers the primary group only.")
+        std.sys.Stdio.eprintln("Multiple processor groups detected. Overall CPU covers the primary group only.")
     }
     let first = read_cpu()
     let measured_at = std.sys.Clock.now()
@@ -31,31 +33,34 @@ priv fn monitor(options: Options, sort: ProcessSort)
         std.sys.Stdio.eprintln("Initial GetSystemTimes failed (Windows error $code)")
     }
     let sampler = cpu_sampler(first)
+    let logical = core_sampler(options.cores != "off")
+    let initial_cores = sample_cores(mut logical)
     let baseline = NetworkBaseline { counters: Map.new() }
     let table = read_network()
     let initial = record_network(mut baseline, move table, std.sys.Clock.now())
     let processes = ProcessSampler { top: options.top, sort, previous: Map.new() }
     let first_memory: MemoryReading = if redraw { read_memory() } else { .Invalid }
     let first_report = sample_processes(mut processes, first_memory)
-    let screen = Screen { live: redraw }
+    let screen = Screen { live: redraw, all_cores: options.cores == "all" }
     if interactive {
         let pid = std.os.current_pid()
         std.sys.Stdio.write_out("SysMon  |  PID $pid  |  ${options.interval_ms} ms  |  CPU window $HISTORY_SIZE  |  Ctrl+C to stop\n")?
         if redraw {
             screen.height = console_height()
             screen.previous_rows = write_frame("CPU  Measuring first interval...", first_memory, read_disks(),
-                initial, first_report, screen)?
+                initial, first_report, initial_cores, screen)?
         } else {
             std.sys.Stdio.write_out("CPU  Measuring first interval...\n")?
         }
     }
     for _ in 0..limit {
         wait_for_sample(measured_at, interval_ns)
-        let sample = sample_system(mut sampler, mut baseline, mut processes)
+        let sample = sample_system(mut sampler, mut logical, mut baseline, mut processes)
         measured_at = sample.cpu_at_ns
         let cpu = cpu_line(sample.cpu, cpu_stats(sampler.history), redraw)
         if redraw { screen.height = console_height() }
-        screen.previous_rows = write_frame(move cpu, sample.memory, sample.disks, sample.network, sample.processes, screen)?
+        screen.previous_rows = write_frame(move cpu, sample.memory, sample.disks, sample.network,
+            sample.processes, sample.cores, screen)?
     }
 }
 
@@ -78,8 +83,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
                 return 2
             },
         }
-        provide { WindowsCpu, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses, WindowsConsole, std.Unsafe } {
-            monitor(options, sort)?
+        if options.cores != "auto" && options.cores != "all" && options.cores != "off" {
+            std.sys.Stdio.eprintln("--cores must be auto, all or off")
+            return 2
+        }
+        provide { std.Unsafe } {
+            provide { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork,
+                WindowsProcesses, WindowsConsole } {
+                monitor(options, sort)?
+            }
         }
         0
     } catch {

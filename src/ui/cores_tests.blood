@@ -1,0 +1,60 @@
+namespace sysmon
+
+test "logical CPU plain output preserves all IDs including missing readings" {
+    let report = CoreReport.Values([.Some(0.0), .None, .Some(100.0), .Some(25.25)])
+    let lines = cpu_section("CPU  50.0%", report, Screen { live: false, height: 1 }, 10)
+    assert lines.len() == 2 && lines[0] == "CPU  50.0%"
+    assert lines[1].starts_with("Logical CPUs  0=0.0%  1=N/A  2=100.0%  3=25.")
+    assert !lines[1].contains("\n")
+}
+
+test "logical CPU grid fits 80 columns and does not reflow at full utilization" {
+    let sizes: [u64; 6] = [1, 8, 24, 64, 128, 256]
+    for count in sizes {
+        let idle = CoreReport.Values(Vec.filled<Option<f64>>(count, .Some(0.0)))
+        let full = CoreReport.Values(Vec.filled<Option<f64>>(count, .Some(100.0)))
+        let screen = Screen { live: true, height: 12, all_cores: true }
+        let a = cpu_section("CPU", idle, screen, 5)
+        let b = cpu_section("CPU", full, screen, 5)
+        assert a.len() == b.len() && b.len() > 1
+        for i in 1..b.len() {
+            assert a[i].len() == b[i].len() && b[i].len() < 80
+        }
+        let last = count - 1
+        assert b[b.len() - 1].ends_with("$last=100.0%")
+    }
+}
+
+test "logical CPU auto view summarizes only when the full grid cannot fit" {
+    let report = CoreReport.Values([.None, .Some(72.5), .Some(50.0)])
+    let small = cpu_section("CPU", report, Screen { live: true, height: 8 }, 7)
+    assert small.len() == 1 && small[0].contains("Top LP 1=72.5%")
+    let fits = cpu_section("CPU", report, Screen { live: true, height: 9 }, 7)
+    assert fits.len() == 2 && fits[1].contains("Logical CPUs")
+    let absent = cpu_section("CPU", .Disabled, Screen { live: true }, 0)
+    assert absent.len() == 1 && absent[0] == "CPU"
+}
+
+test "logical CPU failures keep the system and process measurements visible" {
+    provide { std.sys.Stdio.Capture } {
+        let processes = ProcessReport.Ready { rows: [example_process(7)], top: 1, sort: .Cpu }
+        let _ = write_frame("CPU  25.0%", memory_reading(8, 4, 16, 10), .Ok([test_volume()]),
+            .Ok([test_network_reading()]), processes, .Failed(.QueryFailed(-1)), Screen { live: false })?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.lines().len() == 1 && out.contains("CPU  25.0%  |  Logical CPUs  N/A    NTSTATUS -1")
+        assert out.contains("RAM  50.0%") && out.contains("Disk C: Data") && out.contains("Network  ")
+        assert out.contains("PID 7")
+    }
+}
+
+test "logical CPU all scrolls tall frames without dropping requested processes" {
+    provide { std.sys.Stdio.Capture } {
+        let processes = ProcessReport.Ready { rows: [example_process(7)], top: 1, sort: .Cpu }
+        let cores = CoreReport.Values(Vec.filled<Option<f64>>(24, .Some(50.0)))
+        let screen = Screen { live: true, height: 8, all_cores: true }
+        let count = write_frame("CPU", .Invalid, .Ok([]), .Ok([]), processes, cores, screen)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert count == 0 && out.contains("23= 50.0%") && out.contains("Example.exe")
+        assert !out.contains("[2K")
+    }
+}

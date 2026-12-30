@@ -8,6 +8,7 @@ Package {
         symbols: [
             "GetCurrentProcessId", "GetSystemTimes", "GetLastError",
             "GetActiveProcessorGroupCount", "GlobalMemoryStatusEx",
+            "GetModuleHandleW", "GetProcAddress", "@indirect",
             "GetStdHandle", "GetConsoleMode", "GetConsoleScreenBufferInfo",
             "GetLogicalDrives", "GetDriveTypeW", "GetDiskFreeSpaceExW", "GetVolumeInformationW",
             "GetThreadErrorMode", "SetThreadErrorMode",
