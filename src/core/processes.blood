@@ -1,6 +1,6 @@
 namespace sysmon
 
-@derive(Copy)
+@derive(Copy, std.Json)
 priv struct ProcessTimes {
     created: u64
     kernel: u64
@@ -8,13 +8,13 @@ priv struct ProcessTimes {
     at_ns: u64
 }
 
-@derive(Copy)
+@derive(Copy, std.Json)
 priv struct ProcessMemory {
     working_set: u64
     private_bytes: u64
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Json)
 priv enum ProcessStatus {
     Active
     Exited
@@ -22,6 +22,7 @@ priv enum ProcessStatus {
     Unknown
 }
 
+@derive(std.Json)
 priv struct ProcessInfo {
     pid: u32
     name: str
@@ -30,7 +31,7 @@ priv struct ProcessInfo {
     memory: Option<ProcessMemory> = .None
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Json)
 priv enum ProcessSort { Cpu, Memory }
 
 priv struct ProcessSampler {
@@ -39,6 +40,7 @@ priv struct ProcessSampler {
     previous: Map<u32, ProcessTimes>
 }
 
+@derive(std.Json)
 priv struct ProcessReading {
     info: ProcessInfo
     cpu: Option<f64>

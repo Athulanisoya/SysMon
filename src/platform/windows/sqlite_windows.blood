@@ -1,0 +1,112 @@
+namespace sysmon
+
+// Windows SDK winsqlite3.h, x64. Database and statement handles are opaque
+// pointer-sized values. No SQL statements contain user-supplied text.
+priv extern service WindowsSqlite {
+    fn open(path: std.ffi.CStr, mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
+    fn close(db: u64) -> i32 = "sqlite3_close_v2"
+    fn timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    fn exec(db: u64, sql: std.ffi.CStr, callback: u64, context: u64, message: u64) -> i32 = "sqlite3_exec"
+    fn prepare(db: u64, sql: std.ffi.CStr, length: i32, mut statement: u64, tail: u64) -> i32 = "sqlite3_prepare_v2"
+    fn finalize(statement: u64) -> i32 = "sqlite3_finalize"
+    fn step(statement: u64) -> i32 = "sqlite3_step"
+    fn reset(statement: u64) -> i32 = "sqlite3_reset"
+    fn bind_text(statement: u64, index: i32, @ptr text: [u8], length: i32, destructor: u64) -> i32 = "sqlite3_bind_text"
+    fn bind_int(statement: u64, index: i32, value: i64) -> i32 = "sqlite3_bind_int64"
+    fn bind_double(statement: u64, index: i32, value: f64) -> i32 = "sqlite3_bind_double"
+    fn bind_null(statement: u64, index: i32) -> i32 = "sqlite3_bind_null"
+    fn column_text(statement: u64, column: i32) -> u64 = "sqlite3_column_text"
+    fn column_bytes(statement: u64, column: i32) -> i32 = "sqlite3_column_bytes"
+    fn column_int(statement: u64, column: i32) -> i64 = "sqlite3_column_int64"
+}
+
+priv const SQLITE_ROW: i32 = 100
+priv const SQLITE_DONE: i32 = 101
+priv const MAX_SNAPSHOT_BYTES: u64 = 16_777_216
+
+priv struct HistoryError {
+    operation: str
+    code: i32 = 0
+}
+
+priv fn sqlite_check(status: i32, operation: str) fails { HistoryError } {
+    if status != 0 { fail HistoryError { operation: operation.clone(), code: status } }
+}
+
+priv fn sqlite_close(db: u64) needs { WindowsSqlite } {
+    if db != 0 { let _ = WindowsSqlite.close(db) }
+}
+
+priv fn sqlite_open(path: str, read_only: bool) -> u64 needs { WindowsSqlite } fails { HistoryError } {
+    let db: u64 = 0
+    // SQLITE_OPEN_READONLY or SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE.
+    let flags: i32 = if read_only { 1 } else { 6 }
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) ?? { fail HistoryError { operation: "Invalid path" } }
+        let status = WindowsSqlite.open(name, mut db, flags, 0)
+        if status != 0 {
+            sqlite_close(db)
+            fail HistoryError { operation: "Cannot open database", code: status }
+        }
+    }
+    errdefer sqlite_close(db)
+    sqlite_check(WindowsSqlite.timeout(db, 250), "Set busy timeout")?
+    db
+}
+
+priv fn sqlite_exec(db: u64, sql: std.ffi.CStr) needs { WindowsSqlite } fails { HistoryError } {
+    sqlite_check(WindowsSqlite.exec(db, sql, 0, 0, 0), "Execute SQL")?
+}
+
+priv fn sqlite_prepare(db: u64, sql: std.ffi.CStr) -> u64 needs { WindowsSqlite } fails { HistoryError } {
+    let statement: u64 = 0
+    sqlite_check(WindowsSqlite.prepare(db, sql, -1, mut statement, 0), "Prepare statement")?
+    statement
+}
+
+priv fn sqlite_finalize(statement: u64) needs { WindowsSqlite } {
+    let _ = WindowsSqlite.finalize(statement)
+}
+
+priv fn sqlite_scalar(db: u64, sql: std.ffi.CStr) -> i64 needs { WindowsSqlite } fails { HistoryError } {
+    let statement = sqlite_prepare(db, sql)?
+    defer sqlite_finalize(statement)
+    let status = WindowsSqlite.step(statement)
+    if status != SQLITE_ROW { fail HistoryError { operation: "Read database metadata", code: status } }
+    WindowsSqlite.column_int(statement, 0)
+}
+
+priv fn sqlite_text(statement: u64, index: i32, text: str) needs { WindowsSqlite } fails { HistoryError } {
+    if text.len() > MAX_SNAPSHOT_BYTES { fail HistoryError { operation: "Sample exceeds 16 MiB" } }
+    // SQLITE_TRANSIENT (-1) makes SQLite copy the borrowed bytes before returning.
+    sqlite_check(WindowsSqlite.bind_text(statement, index, text, text.len().to_i32(), std.u64.MAX), "Bind text")?
+}
+
+priv fn sqlite_percent(statement: u64, index: i32, value: Option<f64>) needs { WindowsSqlite } fails { HistoryError } {
+    let status = match value {
+        .Some(percent) => WindowsSqlite.bind_double(statement, index, percent),
+        .None => WindowsSqlite.bind_null(statement, index),
+    }
+    sqlite_check(status, "Bind percentage")?
+}
+
+priv fn sqlite_run(statement: u64) needs { WindowsSqlite } fails { HistoryError } {
+    let status = WindowsSqlite.step(statement)
+    let reset = WindowsSqlite.reset(statement)
+    if status != SQLITE_DONE { fail HistoryError { operation: "Update samples", code: status } }
+    sqlite_check(reset, "Reset statement")?
+}
+
+// Copy exactly the reported UTF-8 bytes while the row is current. Never
+// retain SQLite's pointer across another step, reset or finalize.
+priv fn sqlite_payload(statement: u64) -> str needs { WindowsSqlite, std.Unsafe } fails { HistoryError } {
+    let address = WindowsSqlite.column_text(statement, 0)
+    let size = WindowsSqlite.column_bytes(statement, 0)
+    if address == 0 || size <= 0 || size.to_u64() > MAX_SNAPSHOT_BYTES {
+        fail HistoryError { operation: "Invalid stored sample size" }
+    }
+    let data = std.ffi.Ptr.from_raw<u8>(address)
+    let bytes = Vec.with_capacity<u8>(size.to_u64())
+    for i in 0..size.to_u64() { bytes.push(data.read_at(i)) }
+    std.text.from_utf8(bytes) ?? { fail HistoryError { operation: "Invalid UTF-8 in stored sample" } }
+}

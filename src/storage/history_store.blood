@@ -1,0 +1,90 @@
+namespace sysmon
+
+// The application ID is the ASCII tag SYSM. Only initialize an empty,
+// unclaimed database. Never upgrade or replace a different schema implicitly.
+priv fn history_schema(db: u64, create: bool) needs { WindowsSqlite } fails { HistoryError } {
+    let owner = sqlite_scalar(db, c"PRAGMA application_id")?
+    let version = sqlite_scalar(db, c"PRAGMA user_version")?
+    if owner == 0x5359534D {
+        if version != 1 { fail HistoryError { operation: "Unsupported SysMon history version" } }
+        return
+    }
+    if !create || owner != 0 || version != 0 || sqlite_scalar(db, c"SELECT count(*) FROM sqlite_master")? != 0 {
+        fail HistoryError { operation: "Not a SysMon history database" }
+    }
+    sqlite_exec(db, c"CREATE TABLE samples (id INTEGER PRIMARY KEY, recorded_utc TEXT NOT NULL, cpu_percent REAL, memory_percent REAL, sample_json TEXT NOT NULL)")?
+    sqlite_exec(db, c"PRAGMA application_id = 0x5359534D; PRAGMA user_version = 1")?
+}
+
+priv linear struct HistoryWriter {
+    db: u64
+    insert: u64
+    prune: u64
+}
+
+priv fn open_writer(path: str, keep: u64) -> HistoryWriter needs { WindowsSqlite } fails { HistoryError } {
+    let db = sqlite_open(path, false)?
+    errdefer sqlite_close(db)
+    sqlite_exec(db, c"BEGIN IMMEDIATE")?
+    history_schema(db, true)?
+    sqlite_exec(db, c"COMMIT")?
+    // Readers can inspect completed frames while the writer remains open.
+    sqlite_exec(db, c"PRAGMA journal_mode = WAL")?
+    let insert = sqlite_prepare(db, c"INSERT INTO samples(recorded_utc, cpu_percent, memory_percent, sample_json) VALUES (?, ?, ?, ?)")?
+    errdefer sqlite_finalize(insert)
+    // This store only appends and deletes the oldest prefix. Rowids are
+    // consecutive, so pruning uses the primary key even for long histories.
+    let prune = sqlite_prepare(db, c"DELETE FROM samples WHERE id <= last_insert_rowid() - ?")?
+    errdefer sqlite_finalize(prune)
+    sqlite_check(WindowsSqlite.bind_int(prune, 1, keep.to_i64()), "Bind history limit")?
+    HistoryWriter { db, insert, prune }
+}
+
+priv fn close_writer(move writer: HistoryWriter) needs { WindowsSqlite } {
+    let HistoryWriter { db, insert, prune } = move writer
+    sqlite_finalize(prune)
+    sqlite_finalize(insert)
+    sqlite_close(db)
+}
+
+priv fn finish_history(move writer: Option<HistoryWriter>) needs { WindowsSqlite } {
+    if move writer is .Some(store) { close_writer(move store) }
+}
+
+priv fn rollback_history(db: u64) needs { WindowsSqlite } {
+    let _ = WindowsSqlite.exec(db, c"ROLLBACK", 0, 0, 0)
+}
+
+priv fn save_history(writer: HistoryWriter, row: HistorySample) needs { WindowsSqlite } fails { HistoryError } {
+    let memory: Option<f64> = if row.memory is .Some(stats) { .Some(stats.percent) } else { .None }
+    sqlite_text(writer.insert, 1, row.recorded_utc)?
+    sqlite_percent(writer.insert, 2, row.cpu_percent)?
+    sqlite_percent(writer.insert, 3, memory)?
+    sqlite_text(writer.insert, 4, std.json.encode(row))?
+    sqlite_exec(writer.db, c"BEGIN IMMEDIATE")?
+    errdefer rollback_history(writer.db)
+    sqlite_run(writer.insert)?
+    sqlite_run(writer.prune)?
+    sqlite_exec(writer.db, c"COMMIT")?
+}
+
+// Choose the last N rows by insertion order, even when the wall clock goes
+// backwards. Stream them oldest first without buffering the entire result.
+priv fn show_history(path: str, count: u64) needs { WindowsSqlite, std.Unsafe, std.sys.Stdio }
+    fails { HistoryError, std.sys.IoError } {
+    let db = sqlite_open(path, true)?
+    defer sqlite_close(db)
+    history_schema(db, false)?
+    let statement = sqlite_prepare(db, c"SELECT sample_json FROM samples WHERE id >= coalesce((SELECT id FROM samples ORDER BY id DESC LIMIT 1 OFFSET ?), 0) ORDER BY id")?
+    defer sqlite_finalize(statement)
+    sqlite_check(WindowsSqlite.bind_int(statement, 1, (count - 1).to_i64()), "Bind sample count")?
+    while true {
+        let status = WindowsSqlite.step(statement)
+        if status == SQLITE_DONE { return }
+        if status != SQLITE_ROW { fail HistoryError { operation: "Read samples", code: status } }
+        let text = sqlite_payload(statement)?
+        // Validate before printing, including JSON escapes for control bytes.
+        let sample = std.json.decode<HistorySample>(text) ?? { fail HistoryError { operation: "Invalid stored sample" } }
+        std.sys.Stdio.write_out("${std.json.encode(sample)}\n")?
+    }
+}

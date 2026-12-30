@@ -57,7 +57,7 @@ test "GPU rows fit with a process and zero-traffic interfaces on short screens" 
         let processes = ProcessReport.Ready { rows: [example_process(7)], top: 1, sort: .Cpu }
         let gpu = GpuReport.Ready { rows: [example_gpu_reading(), example_gpu_reading()], counter_error: .None }
         let idle = NetworkReading {
-            name: "Idle", traffic: Traffic { received: 0, sent: 0 }, rates: .Some(TransferRates { download: 0.0, upload: 0.0 }),
+            luid: 1, name: "Idle", traffic: Traffic { received: 0, sent: 0 }, rates: .Some(TransferRates { download: 0.0, upload: 0.0 }),
         }
         let screen = Screen { live: true, height: 15 }
         let count = write_frame("CPU", .Invalid, .Ok([]), .Ok([test_network_reading(), move idle]),

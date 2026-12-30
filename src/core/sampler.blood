@@ -6,6 +6,7 @@ priv struct SystemSample {
     cpu: CpuReading
     cpu_at_ns: u64
     cores: CoreReport
+    cores_at_ns: u64
     memory: MemoryReading
     memory_at_ns: u64
     network: Result<Vec<NetworkReading>, u32>
@@ -14,6 +15,7 @@ priv struct SystemSample {
     gpu: GpuReport
     gpu_at_ns: u64
     processes: ProcessReport
+    processes_at_ns: u64
 }
 
 priv struct CoreSampler {
@@ -77,6 +79,7 @@ priv fn sample_system(mut sampler: CpuSampler, mut logical: CoreSampler,
     let counters = read_cpu()
     let cpu_at_ns = std.sys.Clock.now()
     let cores = sample_cores(mut logical)
+    let cores_at_ns = std.sys.Clock.now()
     let memory = read_memory()
     let memory_at_ns = std.sys.Clock.now()
     let table = read_network()
@@ -87,8 +90,9 @@ priv fn sample_system(mut sampler: CpuSampler, mut logical: CoreSampler,
     let gpu = sample_gpu(mut graphics)
     let gpu_at_ns = std.sys.Clock.now()
     let report = sample_processes(mut processes, memory)
-    SystemSample { cpu, cpu_at_ns, cores, memory, memory_at_ns, network, network_at_ns, disks, gpu, gpu_at_ns,
-        processes: report }
+    let processes_at_ns = std.sys.Clock.now()
+    SystemSample { cpu, cpu_at_ns, cores, cores_at_ns, memory, memory_at_ns, network, network_at_ns,
+        disks, gpu, gpu_at_ns, processes: report, processes_at_ns }
 }
 
 @derive(Copy)

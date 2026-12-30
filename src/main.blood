@@ -16,12 +16,36 @@ priv struct Options {
     cores: str
     @cli.Command(default: "on", help: "GPU utilization, memory and available temperatures: on or off")
     gpu: str
+    @cli.Command(help: "Record local SQLite history in this database file (default off)")
+    history: Option<str>
+    @cli.Command(long: "history-limit", help: "Keep the newest N samples in the database (1 to 1000000, default 3600)")
+    history_limit: Option<u64>
+    @cli.Command(long: "history-last", help: "Read the last N samples as JSON lines and exit (requires --history)")
+    history_last: Option<u64>
+}
+
+priv fn valid_history_options(options: Options) -> bool {
+    if options.history_limit.is_some() && options.history_last.is_some() { return false }
+    let .Some(path) = options.history else {
+        return options.history_limit.is_none() && options.history_last.is_none()
+    }
+    if path.trim().is_empty() || path == ":memory:" || path.starts_with("file:") { return false }
+    let count = options.history_last ?? options.history_limit ?? DEFAULT_HISTORY_LIMIT
+    count > 0 && count <= MAX_HISTORY_LIMIT
 }
 
 priv fn monitor(options: Options, sort: ProcessSort)
     needs { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses,
-        WindowsGpu, WindowsGpuCounters, WindowsConsole, std.Unsafe, std.sys.Clock, std.sys.Stdio }
-    fails { std.sys.IoError } {
+        WindowsGpu, WindowsGpuCounters, WindowsConsole, WindowsSqlite, std.Unsafe, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, HistoryError } {
+    if options.history is .Some(path) && options.history_last is .Some(count) {
+        show_history(path, count)?
+        return
+    }
+    let writer: Option<HistoryWriter> = if options.history is .Some(path) {
+        .Some(open_writer(path, options.history_limit ?? DEFAULT_HISTORY_LIMIT)?)
+    } else { .None }
+    defer finish_history(move writer)
     let interval_ns = options.interval_ms * 1_000_000
     let limit = options.count ?? std.u64.MAX
     let interactive = std.sys.Stdio.is_tty(1)
@@ -48,8 +72,11 @@ priv fn monitor(options: Options, sort: ProcessSort)
     let first_report = sample_processes(mut processes, first_memory)
     let screen = Screen { live: redraw, all_cores: options.cores == "all" }
     if interactive {
+        let mode = if writer.is_some() {
+            "REC SQLite ${options.history_limit ?? DEFAULT_HISTORY_LIMIT}"
+        } else { "CPU window $HISTORY_SIZE" }
         let pid = std.os.current_pid()
-        std.sys.Stdio.write_out("SysMon  |  PID $pid  |  ${options.interval_ms} ms  |  CPU window $HISTORY_SIZE  |  Ctrl+C to stop\n")?
+        std.sys.Stdio.write_out("SysMon  |  PID $pid  |  ${options.interval_ms} ms  |  $mode  |  Ctrl+C to stop\n")?
         if redraw {
             screen.height = console_height()
             screen.previous_rows = write_frame("CPU  Measuring first interval...", first_memory, read_disks(),
@@ -61,11 +88,17 @@ priv fn monitor(options: Options, sort: ProcessSort)
     for _ in 0..limit {
         wait_for_sample(measured_at, interval_ns)
         let sample = sample_system(mut sampler, mut logical, mut baseline, mut graphics, mut processes)
+        let utc = if writer.is_some() { std.time.format_rfc3339(std.sys.Clock.wall()) } else { "" }
+        let previous_ns = measured_at
         measured_at = sample.cpu_at_ns
         let cpu = cpu_line(sample.cpu, cpu_stats(sampler.history), redraw)
         if redraw { screen.height = console_height() }
         screen.previous_rows = write_frame(move cpu, sample.memory, sample.disks, sample.network,
             sample.processes, sample.cores, sample.gpu, screen)?
+        if writer is .Some(store) {
+            let row = history_sample(move sample, move utc, options.interval_ms, previous_ns)
+            save_history(store, row)?
+        }
     }
 }
 
@@ -96,14 +129,32 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
             std.sys.Stdio.eprintln("--gpu must be on or off")
             return 2
         }
+        if !valid_history_options(options) {
+            std.sys.Stdio.eprintln("Use --history FILE with at most one of --history-limit N or --history-last N (1 to 1000000)")
+            return 2
+        }
         provide { std.Unsafe } {
             provide { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork,
-                WindowsProcesses, WindowsGpu, WindowsGpuCounters, WindowsConsole } {
+                WindowsProcesses, WindowsGpu, WindowsGpuCounters, WindowsConsole, WindowsSqlite } {
                 monitor(options, sort)?
             }
         }
         0
     } catch {
+        HistoryError { operation, code } => {
+            let suffix = if code != 0 { " (SQLite code $code)" } else { "" }
+            let reason = match code {
+                5 => "Database busy. Close other writers.",
+                8 => "Database is read-only.",
+                11 => "Database is corrupt.",
+                13 => "Disk is full.",
+                14 => "Check the path, parent directory and permissions.",
+                26 => "File is not a SQLite database.",
+                _ => "",
+            }
+            std.sys.Stdio.eprintln("SysMon history failed: $operation$suffix $reason".trim())
+            1
+        },
         std.sys.IoError { kind, .. } => {
             if kind is .BrokenPipe { return 0 }
             std.sys.Stdio.eprintln("SysMon output failed ($kind)")

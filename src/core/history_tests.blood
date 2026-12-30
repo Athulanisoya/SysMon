@@ -1,0 +1,86 @@
+namespace sysmon
+
+priv fn example_frame() -> SystemSample {
+    let first = example_process(7)
+    first.info.name = "quoted \"file\" 雪.exe"
+    let second = example_process(8)
+    let network = test_network_reading()
+    network.traffic.received = std.u64.MAX
+    SystemSample {
+        cpu: .Percent(0.0), cpu_at_ns: 101, cores: .Values([.Some(0.0), .None]), cores_at_ns: 102,
+        memory: memory_reading(8, 4, 16, 8), memory_at_ns: 103,
+        network: .Ok([move network]), network_at_ns: 104,
+        disks: .Ok([test_volume()]), gpu: .Ready { rows: [example_gpu_reading()], counter_error: .Some(5) },
+        gpu_at_ns: 106, processes: .Ready { rows: [move first, move second], top: 1, sort: .Memory },
+        processes_at_ns: 107,
+    }
+}
+
+priv fn example_history(move utc: str) -> HistorySample {
+    history_sample(example_frame(), move utc, 250, 1)
+}
+
+test "history JSON preserves raw counters unicode timestamps and the requested process ranks" {
+    let row = example_history("2026-01-02T03:04:05.123Z")
+    let json = std.json.encode(row)
+    let saved = std.json.decode<HistorySample>(json)?
+    assert saved.recorded_utc == row.recorded_utc && saved.interval_ms == 250 && saved.elapsed_ns == .Some(100)
+    assert saved.cpu_percent == .Some(0.0)
+    assert saved.cores is .Some(c) && c.len() == 2 && c[0] == .Some(0.0) && c[1].is_none()
+    assert saved.memory is .Some(m) && m.used == 4 && m.virtual_available == 8
+    assert saved.network is .Some(n) && n[0].luid == 1 && n[0].traffic.received == std.u64.MAX
+    assert saved.disks is .Some(d) && d[0].capacity is .Some(cap) && cap.percent == 25.0
+    assert saved.gpus is .Some(g) && g[0].adapter.temperature == .Some(51.5) && g[0].shared == .Some(0)
+    assert saved.issues.get_view_str("gpu_counters") is .Some(code) && code == "PDH 5"
+    assert saved.process_count == .Some(2) && saved.process_sort == .Some(.Memory)
+    assert saved.processes is .Some(p) && p.len() == 1 && p[0].info.name == "quoted \"file\" 雪.exe"
+    assert saved.cpu_at_ns == 101 && saved.cores_at_ns == 102 && saved.memory_at_ns == 103
+    assert saved.network_at_ns == 104 && saved.gpu_at_ns == 106 && saved.processes_at_ns == 107
+}
+
+test "history distinguishes disabled collectors missing values errors and an empty list" {
+    let frame = example_frame()
+    frame.cpu = .NewBaseline
+    frame.cores = .Disabled
+    frame.memory = .ReadFailed(5)
+    frame.disks = .Err(21)
+    frame.network = .Ok([])
+    frame.gpu = .Disabled
+    frame.processes = .Failed(87)
+    let saved = history_sample(move frame, "2026-01-01T00:00:00Z", 1000, 102)
+    assert saved.cpu_percent.is_none() && saved.elapsed_ns.is_none()
+    assert saved.memory.is_none() && saved.disks.is_none() && saved.process_count.is_none()
+    assert saved.cores.is_none() && saved.gpus.is_none() && saved.processes.is_none()
+    assert saved.network is .Some(net) && net.is_empty()
+    assert saved.issues.len() == 4 && saved.issues.contains("cpu") && saved.issues.contains("memory")
+    assert saved.issues.contains("disks") && saved.issues.contains("processes")
+}
+
+test "history preserves individual disk failures and network resets" {
+    let frame = example_frame()
+    let volume = test_volume()
+    volume.reading = .ReadFailed(5)
+    frame.disks = .Ok([test_volume(), move volume])
+    let adapter = test_network_reading()
+    adapter.rates = .None
+    frame.network = .Ok([move adapter])
+    let row = history_sample(move frame, "2026-01-01T00:00:00Z", 1000, 0)
+    assert row.disks is .Some(d) && d[0].capacity.is_some() && d[1].error.is_some() && d[1].capacity.is_none()
+    assert row.network is .Some(n) && n[0].rates.is_none() && n[0].traffic.sent == 524_288
+}
+
+test "history process retention preserves rank order and total count" (seed: u64, mut t: std.Tape) {
+    let count = t.uint_span(0, 64)
+    let top = t.uint_span(1, 128)
+    let rows: Vec<ProcessReading> = []
+    for i in 0..count { rows.push(example_process((i + 10).to_u32())) }
+    let frame = example_frame()
+    frame.processes = .Ready { rows, top, sort: .Cpu }
+    let saved = history_sample(move frame, "2026-01-01T00:00:00Z", 1000, 1)
+    assert saved.process_count == .Some(count)
+    assert saved.processes is .Some(_)
+    if saved.processes is .Some(records) {
+        assert records.len() == (if top < count { top } else { count })
+        for i in 0..records.len() { assert records[i].info.pid.to_u64() == i + 10 }
+    }
+}

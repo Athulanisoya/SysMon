@@ -1,7 +1,7 @@
 namespace sysmon
 
 // Keep byte counts exact until display. Virtual sizes describe this process.
-@derive(Copy)
+@derive(Copy, std.Json)
 priv struct MemoryStats {
     total: u64
     used: u64

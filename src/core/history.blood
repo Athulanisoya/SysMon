@@ -1,0 +1,116 @@
+namespace sysmon
+
+priv const DEFAULT_HISTORY_LIMIT: u64 = 3600
+priv const MAX_HISTORY_LIMIT: u64 = 1_000_000
+
+@derive(std.Json)
+priv struct HistoryDisk {
+    drive: str
+    label: Option<str>
+    at_ns: u64
+    capacity: Option<DiskStats>
+    error: Option<str>
+}
+
+// The version 1 snapshot is independent of screen size and formatting. A
+// missing collector has null data. Only a failed collector adds an issue.
+@derive(std.Json)
+priv struct HistorySample {
+    recorded_utc: str
+    interval_ms: u64
+    elapsed_ns: Option<u64>
+    cpu_at_ns: u64
+    cpu_percent: Option<f64> = .None
+    cores_at_ns: u64
+    cores: Option<Vec<Option<f64>>> = .None
+    memory_at_ns: u64
+    memory: Option<MemoryStats> = .None
+    disks: Option<Vec<HistoryDisk>> = .None
+    network_at_ns: u64
+    network: Option<Vec<NetworkReading>> = .None
+    gpu_at_ns: u64
+    gpus: Option<Vec<GpuReading>> = .None
+    processes_at_ns: u64
+    process_count: Option<u64> = .None
+    process_sort: Option<ProcessSort> = .None
+    processes: Option<Vec<ProcessReading>> = .None
+    issues: Map<str, str>
+}
+
+priv fn history_disk(move volume: DiskVolume) -> HistoryDisk {
+    let disk = HistoryDisk {
+        drive: volume.drive, label: volume.label, at_ns: volume.at_ns, capacity: .None, error: .None,
+    }
+    match volume.reading {
+        .Capacity(stats) => { disk.capacity = .Some(stats) },
+        .ReadFailed(code) => { disk.error = .Some("Windows error $code") },
+        .Invalid => { disk.error = .Some("Invalid capacity") },
+    }
+    disk
+}
+
+// Rendering borrows the frame first. Transfer the owned measurement vectors
+// here afterwards, keeping only the requested process ranks.
+priv fn history_sample(move sample: SystemSample, move utc: str, interval_ms: u64, previous_ns: u64) -> HistorySample {
+    let row = HistorySample {
+        recorded_utc: utc, interval_ms,
+        elapsed_ns: if sample.cpu_at_ns > previous_ns { .Some(sample.cpu_at_ns - previous_ns) } else { .None },
+        cpu_at_ns: sample.cpu_at_ns, cores_at_ns: sample.cores_at_ns, memory_at_ns: sample.memory_at_ns,
+        network_at_ns: sample.network_at_ns, gpu_at_ns: sample.gpu_at_ns, processes_at_ns: sample.processes_at_ns,
+        issues: Map.new(),
+    }
+    match sample.cpu {
+        .Percent(value) => { row.cpu_percent = .Some(value) },
+        .ReadFailed(code) => row.issues.insert("cpu", "Windows error $code"),
+        .NewBaseline => row.issues.insert("cpu", "Rebuilding baseline"),
+        .InvalidInterval => row.issues.insert("cpu", "Invalid interval"),
+    }
+    match move sample.cores {
+        .Disabled => (),
+        .Values(values) => { row.cores = .Some(move values) },
+        .Failed(error) => {
+            let reason = match error {
+                .Unavailable(code) => "Windows error $code",
+                .QueryFailed(status) => "NTSTATUS $status",
+                .SizeMismatch => "Unexpected processor count or record size",
+            }
+            row.issues.insert("cores", move reason)
+        },
+    }
+    match sample.memory {
+        .Snapshot(stats) => { row.memory = .Some(stats) },
+        .ReadFailed(code) => row.issues.insert("memory", "Windows error $code"),
+        .Invalid => row.issues.insert("memory", "Invalid counters"),
+    }
+    match move sample.disks {
+        .Ok(volumes) => {
+            let disks: Vec<HistoryDisk> = []
+            for volume in move volumes { disks.push(history_disk(move volume)) }
+            row.disks = .Some(move disks)
+        },
+        .Err(code) => row.issues.insert("disks", "Windows error $code"),
+    }
+    match move sample.network {
+        .Ok(readings) => { row.network = .Some(move readings) },
+        .Err(code) => row.issues.insert("network", "Windows error $code"),
+    }
+    match move sample.gpu {
+        .Disabled => (),
+        .Failed(status) => row.issues.insert("gpu", "NTSTATUS $status"),
+        .Ready { rows, counter_error } => {
+            row.gpus = .Some(move rows)
+            if counter_error is .Some(code) { row.issues.insert("gpu_counters", "PDH $code") }
+        },
+    }
+    match move sample.processes {
+        .Disabled => (),
+        .Failed(code) => row.issues.insert("processes", "Windows error $code"),
+        .Ready { rows, top, sort } => {
+            row.process_count = .Some(rows.len())
+            row.process_sort = .Some(sort)
+            if top < rows.len() { rows.truncate(top) }
+            row.processes = .Some(move rows)
+        },
+    }
+    row
+}

@@ -7,3 +7,10 @@
 *.o
 *.obj
 /sysmon
+# Local SysMon history, SQLite journals and WAL sidecars
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*

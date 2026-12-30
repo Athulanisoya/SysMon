@@ -1,6 +1,6 @@
 namespace sysmon
 
-@derive(Copy)
+@derive(Copy, std.Json)
 priv struct Traffic {
     received: u64
     sent: u64
@@ -12,13 +12,15 @@ priv struct Adapter {
     traffic: Traffic
 }
 
-@derive(Copy)
+@derive(Copy, std.Json)
 priv struct TransferRates {
     download: f64
     upload: f64
 }
 
+@derive(std.Json)
 priv struct NetworkReading {
+    luid: u64
     name: str
     traffic: Traffic
     rates: Option<TransferRates>
@@ -67,7 +69,7 @@ priv fn record_network(mut previous: NetworkBaseline, move table: Result<Vec<Ada
                     transfer_rates(before, adapter.traffic, elapsed)
                 } else { .None }
                 next.insert(adapter.luid, adapter.traffic)
-                readings.push(NetworkReading { name: adapter.name, traffic: adapter.traffic, rates })
+                readings.push(NetworkReading { luid: adapter.luid, name: adapter.name, traffic: adapter.traffic, rates })
             }
         },
     }

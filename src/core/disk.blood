@@ -1,6 +1,6 @@
 namespace sysmon
 
-@derive(Copy)
+@derive(Copy, std.Json)
 priv struct DiskStats {
     total: u64
     available: u64

@@ -1,0 +1,97 @@
+namespace sysmon
+
+test "history retains the newest rows in insertion order during recording and after reopening" {
+    provide { std.Unsafe, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("sysmon")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "history 雪.db")
+        provide { WindowsSqlite } {
+            let writer = open_writer(path, 2)?
+            defer close_writer(move writer)
+            save_history(writer, example_history("2026-01-01T00:00:03Z"))?
+            save_history(writer, example_history("2026-01-01T00:00:02Z"))?
+            save_history(writer, example_history("2026-01-01T00:00:01Z"))?
+            assert sqlite_scalar(writer.db, c"SELECT count(*) FROM samples")? == 2
+            assert sqlite_scalar(writer.db, c"SELECT min(id) FROM samples")? == 2
+            show_history(path, 10)?
+            let output = std.sys.Stdio.Capture.stdout_text()?
+            assert output.lines().len() == 2
+            assert output.lines()[0].contains("00:00:02Z") && output.lines()[1].contains("00:00:01Z")
+        }
+        provide { WindowsSqlite } {
+            let resumed = open_writer(path, 2)?
+            defer close_writer(move resumed)
+            save_history(resumed, example_history("2026-01-01T00:00:04Z"))?
+            assert sqlite_scalar(resumed.db, c"SELECT min(id) FROM samples")? == 3
+        }
+        std.sys.Stdio.Capture.clear_stdout()
+        provide { WindowsSqlite } { show_history(path, 1)? }
+        let newest = std.sys.Stdio.Capture.stdout_text()?
+        assert newest.lines().len() == 1 && newest.contains("00:00:04Z")
+    }
+}
+
+test "history atomic pruning rolls the new insert back when deletion fails" {
+    provide { WindowsSqlite } {
+        let writer = open_writer(":memory:", 1)?
+        defer close_writer(move writer)
+        save_history(writer, example_history("2026-01-01T00:00:01Z"))?
+        sqlite_exec(writer.db, c"CREATE TEMP TRIGGER fail_trim BEFORE DELETE ON samples BEGIN SELECT RAISE(ABORT,'test'); END")?
+        let result = try save_history(writer, example_history("2026-01-01T00:00:02Z"))
+        assert result.is_err()
+        assert sqlite_scalar(writer.db, c"SELECT count(*) FROM samples")? == 1
+        assert sqlite_scalar(writer.db, c"SELECT min(id) FROM samples")? == 1
+        sqlite_exec(writer.db, c"DROP TRIGGER fail_trim")?
+        save_history(writer, example_history("2026-01-01T00:00:03Z"))?
+        assert sqlite_scalar(writer.db, c"SELECT min(id) FROM samples")? == 2
+    }
+}
+
+test "history SQL columns keep valid zeros separate from missing readings" {
+    provide { WindowsSqlite } {
+        let writer = open_writer(":memory:", 3)?
+        defer close_writer(move writer)
+        let row = example_history("2026-01-01T00:00:01Z")
+        save_history(writer, row)?
+        row.cpu_percent = .None
+        row.memory = .None
+        save_history(writer, row)?
+        assert sqlite_scalar(writer.db, c"SELECT count(*) FROM samples WHERE cpu_percent = 0 AND memory_percent = 50")? == 1
+        assert sqlite_scalar(writer.db, c"SELECT count(*) FROM samples WHERE cpu_percent IS NULL AND memory_percent IS NULL")? == 1
+    }
+}
+
+test "history refuses unrelated databases and unknown schema versions" {
+    provide { WindowsSqlite } {
+        let db = sqlite_open(":memory:", false)?
+        defer sqlite_close(db)
+        sqlite_exec(db, c"CREATE TABLE unrelated (value INTEGER); INSERT INTO unrelated VALUES(42)")?
+        assert (try history_schema(db, true)).is_err()
+        assert (try history_schema(db, false)).is_err()
+        assert sqlite_scalar(db, c"SELECT value FROM unrelated")? == 42
+        assert sqlite_scalar(db, c"PRAGMA application_id")? == 0
+        sqlite_exec(db, c"PRAGMA application_id = 0x5359534D; PRAGMA user_version = 2")?
+        assert (try history_schema(db, true)).is_err()
+        assert sqlite_scalar(db, c"PRAGMA user_version")? == 2
+    }
+}
+
+test "history rejects malformed saved data without printing untrusted text" {
+    provide { std.Unsafe, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, WindowsSqlite } {
+        let dir = std.r#test.TempDir.with_prefix("sysmonbad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "invalid.db")
+        let writer = open_writer(path, 2)?
+        defer close_writer(move writer)
+        sqlite_exec(writer.db, c"INSERT INTO samples(recorded_utc, sample_json) VALUES ('invalid', 'bad' || char(27) || '[2J')")?
+        let rejected = try {
+            show_history(path, 1)?
+            false
+        } catch {
+            HistoryError { operation, .. } => operation == "Invalid stored sample",
+            _ => ?
+        }
+        assert rejected
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}

@@ -4,6 +4,7 @@ test "default refresh is one second and the monitor runs continuously" {
     let options = cli.parse<Options>([])?
     assert options.interval_ms == 1000
     assert options.count.is_none()
+    assert options.history.is_none() && options.history_limit.is_none() && options.history_last.is_none()
     assert options.top == 5 && options.sort == "cpu"
     assert options.cores == "auto" && options.gpu == "on"
 }
@@ -128,5 +129,49 @@ test "GPU CLI rejects invalid modes and off leaves the rest of the monitor runni
         assert main() == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert !out.contains("  |  GPU ") && out.contains("  |  Logical CPUs  ") && out.contains("  |  Processes  ")
+    }
+}
+
+test "history CLI rejects missing paths invalid limits and conflicting modes before collection" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test } {
+        for args in ["--history-limit 10", "--history-last 1", "--history :memory:", "--history file:log",
+            "--history log --history-last 0", "--history log --history-limit 1000001",
+            "--history log --history-limit 3 --history-last 2"] {
+            std.sys.Env.Test.clear_args()
+            for arg in args.split(" ") { std.sys.Env.Test.push_arg(arg) }
+            std.sys.Env.Test.push_arg("-n")
+            std.sys.Env.Test.push_arg("1")
+            assert main() == 2
+        }
+        assert std.sys.Clock.Test.reading() == 0 && std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "history CLI records one row per interval and replays without sampling or creating missing files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sysmoncli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "sample.db")
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test } {
+            for arg in ["--history", path.clone(), "--history-last", "1"] { std.sys.Env.Test.push_arg(arg) }
+            assert main() == 1 && !std.sys.Fs.exists(path)?
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("SysMon history failed")
+            std.sys.Env.Test.clear_args()
+            for arg in ["--history", path.clone(), "--history-limit", "2", "-i", "250", "-n", "3",
+                "--cores", "off", "--gpu", "off", "--top", "0"] { std.sys.Env.Test.push_arg(arg) }
+            assert main() == 0
+            let live = std.sys.Stdio.Capture.stdout_text()?
+            assert live.lines().len() == 3 && live.starts_with("CPU  ")
+            std.sys.Env.Test.clear_args()
+            std.sys.Stdio.Capture.clear_stdout()
+            for arg in ["--history", path.clone(), "--history-last", "5"] { std.sys.Env.Test.push_arg(arg) }
+            assert main() == 0 && std.sys.Clock.Test.reading() == 750_000_000
+            let saved = std.sys.Stdio.Capture.stdout_text()?
+            assert saved.lines().len() == 2
+            let row = std.json.decode<HistorySample>(saved.lines()[1])?
+            assert row.elapsed_ns == .Some(250_000_000) && row.recorded_utc == "1970-01-01T00:00:00.75Z"
+            assert row.gpus.is_none() && row.cores.is_none() && row.processes.is_none()
+            assert !row.issues.contains("gpu") && !row.issues.contains("cores") && !row.issues.contains("processes")
+        }
     }
 }

@@ -2,7 +2,7 @@ namespace sysmon
 
 priv fn test_network_reading() -> NetworkReading {
     NetworkReading {
-        name: "Office LAN",
+        luid: 1, name: "Office LAN",
         traffic: Traffic { received: 1_048_576, sent: 524_288 },
         rates: .Some(TransferRates { download: 2048.0, upload: 0.0 }),
     }

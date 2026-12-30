@@ -1,8 +1,8 @@
 # SysMon for Windows
 
-**Phase 3C · GPU and system monitoring**
+**Phase 3D · Historical metric recording**
 
-SysMon shows overall and per-logical-processor CPU usage, memory, GPU load and memory, available GPU temperatures, disks, network traffic and the five busiest Windows processes. It refreshes once per second by default. Use `--sort memory` to find the largest working sets. The program uses Blood and Windows APIs directly, with no external packages, native shims, worker threads or data files.
+SysMon shows overall and per-logical-processor CPU usage, memory, GPU load and memory, available GPU temperatures, disks, network traffic and the five busiest Windows processes. It refreshes once per second by default. Use `--sort memory` to find the largest working sets. Enable [local SQLite history](#historical-metric-recording) to review earlier intervals. The program uses Blood and Windows APIs directly, with no external packages or native shims.
 
 ## Run the monitor
 
@@ -38,6 +38,9 @@ This illustrative example uses `--cores all --interval-ms 250 --top 2` on a four
 | `-n`, `--count` | Stop after a positive number of intervals. Omit for continuous monitoring. The baseline is excluded. Missing intervals count toward the limit. |
 | `--cores` | `auto` (default) fits the grid to the terminal and shows the busiest logical processor if space is tight. `all` shows every logical processor, scrolling if necessary. `off` skips the logical processor query. |
 | `--gpu` | `on` (default) includes [GPU monitoring](#gpu-monitoring). `off` skips the adapter and performance queries. |
+| `--history FILE` | Append completed samples to a dedicated local SQLite file. Omit to leave recording off. |
+| `--history-limit N` | Keep the newest 1 to 1,000,000 samples across runs. Default 3,600. Requires `--history`. |
+| `--history-last N` | Print the newest 1 to 1,000,000 available samples as JSON lines and exit. Requires `--history` and excludes `--history-limit`. |
 | `-t`, `--top` | Maximum process rows per interval. Default 5. Use 0 to disable process collection. |
 | `-s`, `--sort` | Rank by `cpu` (default) or `memory` (working set), largest first. |
 | `-h`, `--help` | Show all options and exit. |
@@ -52,7 +55,7 @@ This illustrative example uses `--cores all --interval-ms 250 --top 2` on a four
 .\build\SysMon.exe --top 0 --count 3
 ```
 
-Pipes, files and consoles without virtual terminal support receive one combined line per interval without cursor controls. Both `auto` and `all` include every logical processor in that line. Exit code 0 means completion or a closed output pipe, 1 means an output failure, and 2 means a usage error. If a collector fails, its fields show `N/A` with a reason. The other collectors keep reporting, and SysMon retries on the next interval.
+Pipes, files and consoles without virtual terminal support receive one combined line per interval without cursor controls. Both `auto` and `all` include every logical processor in that line. Exit code 0 means completion or a closed output pipe, 1 means an output or history failure, and 2 means a usage error. If a collector fails, its fields show `N/A` with a reason. The other collectors keep reporting, and SysMon retries on the next interval.
 
 Ctrl+C uses the Windows console's interrupt handling. An isolated console test confirmed exit with status `0xC000013A`. A host that passes a literal control character as input may leave the monitor running. Use `--count` for automated runs.
 
@@ -64,7 +67,7 @@ Use PowerShell 7 beside [package.blood](package.blood). If a terminal predates t
 $env:Path = "$env:LOCALAPPDATA\Programs\Blood-0.0.26\bin;$env:ProgramFiles\LLVM\bin;$env:Path"
 ```
 
-The following commands stop on the first failed build step. Expect 96 tests per suite, 1,024 generated cases each for overall CPU, logical CPU, GPU, RAM, disk, network and process properties, a successful check and three combined readings. Lint exits successfully with one advisory about the size of the native network row. The network section explains why.
+The following commands stop on the first failed build step. Expect 107 tests per suite, 1,024 generated cases each for overall CPU, logical CPU, GPU, RAM, disk, network, process and history properties, a successful check and three combined readings. Lint exits successfully with one advisory about the size of the native network row. The network section explains why.
 
 ```powershell
 New-Item -ItemType Directory -Force -Path .\build | Out-Null
@@ -73,6 +76,7 @@ blood test &&
     blood test --engine native --release &&
     blood test --engine vm --seeds 1024 -k 'percentage is bounded' &&
     blood test --engine vm --seeds 1024 -k 'network rates are nonnegative' &&
+    blood test --engine vm --seeds 1024 -k 'history process retention' &&
     blood check &&
     blood lint &&
     blood build sysmon.main --target x86_64-pc-windows-msvc -o .\build\SysMon.exe &&
@@ -80,6 +84,62 @@ blood test &&
 ```
 
 For a quick iteration, run `blood test` and `blood run -- --interval-ms 250 --count 6`. Use `blood test --list` to see the individual tests.
+
+## Historical metric recording
+
+Phase 3D saves each completed monitoring interval to a local SQLite file. **Recording is off by default.** The existing 60-interval CPU average and peak work independently of the file.
+
+### Record, inspect and resume
+
+In PowerShell 7, record ten one-second intervals and keep up to 3,600 samples. Use a local path outside synced folders. The parent directory must exist.
+
+```powershell
+$db = Join-Path $env:LOCALAPPDATA 'SysMon.db'
+.\build\SysMon.exe --history $db --history-limit 3600 --count 10
+```
+
+The live title includes `REC SQLite 3600`. The first measuring frame establishes baselines and adds no row. Piped live output keeps its usual format. Omit `--count` for continuous recording. Running the command again appends to the same database.
+
+Read the last five committed samples while the monitor runs or after it stops. The read command returns one JSON object per line, oldest first within that selection. It exits without starting any collectors. A missing database produces an error.
+
+```powershell
+.\build\SysMon.exe --history $db --history-last 5 |
+    ForEach-Object { $_ | ConvertFrom-Json } |
+    Select-Object recorded_utc, cpu_percent, @{Name='RAM_percent'; Expression={$_.memory.percent}}, process_count
+```
+
+Use `--history-limit` to set the **total row limit across sessions**. The default is 3,600 rows per database, roughly an hour at one second per interval or six minutes at 100 ms. Each new write enforces the current run's limit, including when it is lower than a previous run's. Retention follows insertion order even if the computer's clock changes. Disk use depends on the size of each sample. SQLite can reuse freed pages and the file may stay at its previous size. A single JSON sample is limited to 16 MiB.
+
+**Local data.** The file contains unencrypted names of processes, adapters, interfaces and disk labels. Use `--top 0` to skip process data. Keep the database and its sidecars private. This repository ignores common SQLite filenames and journals. SysMon never uploads the history.
+
+### What a sample contains
+
+| Field | Meaning |
+| --- | --- |
+| `recorded_utc`, `interval_ms`, `elapsed_ns` | UTC at the end of collection, requested refresh interval and measured time between CPU samples. |
+| `cpu_percent`, `cores` | Overall utilization and logical processor percentages in Windows order. |
+| `memory`, `disks` | RAM, SysMon virtual address space and per-volume capacity measurements. Sizes are bytes. |
+| `network` | Interface LUID, name, cumulative byte counts and rates in bytes per second. |
+| `gpus` | Adapter identity, memory limits and usage in bytes, busiest engine percentage and available temperature in °C. |
+| `process_count`, `process_sort`, `processes` | Count before truncation, sorting criterion and at most `--top` ranked process records. A small terminal does not reduce this limit. |
+| `issues` | Collector errors or other reasons a sample could not be measured. A failed volume also has its own `error` field. |
+
+The `*_at_ns` fields record the end of the corresponding collection step on a monotonic clock. Disks and process times carry individual measurement timestamps. Use these values for differences within a run and UTC for calendar time. Unavailable measurements are JSON `null`. A disabled collector has null data and no failure entry. An empty list means the collector ran and found no entries. Measured zeros remain numeric. Preserve 64-bit integers when importing raw counters.
+
+The `samples` table exposes frequently queried values directly. The remaining data is in `sample_json`. For example, a SQLite reader can calculate the average CPU utilization of the last 60 intervals with this query.
+
+```sql
+SELECT AVG(cpu_percent) AS average_cpu, COUNT(cpu_percent) AS measured_intervals
+FROM (SELECT cpu_percent FROM samples ORDER BY id DESC LIMIT 60);
+```
+
+### Storage and Blood concepts
+
+- **Ownership.** The console borrows the completed `SystemSample`. Then `history_sample` takes it by `move` and transfers the vectors into a record. `Vec.truncate` keeps only the requested process ranks. Recording needs no second round of Windows queries.
+- **Typed serialization.** `@derive(std.Json)` generates the encoder and decoder for the record and nested measurements. `Option` represents missing values. The SQL summary columns use `NULL` for missing CPU and RAM percentages. Replay validates each stored record and emits one at a time.
+- **Native storage.** Blood 0.0.26 lists `bsqlite` and `sql.sqlite`. The [first-party database engine](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/bsqlite/README.md#file-access-and-limits) documents an exclusive Windows writer lock until close. For live reads, SysMon binds [the Windows system SQLite library](https://learn.microsoft.com/en-us/dotnet/standard/data/sqlite/custom-versions) directly through `WindowsSqlite` and the SDK's `winsqlite3.lib`. The executable needs no downloaded database package. The [WAL journal](https://sqlite.org/wal.html) allows readers on the same computer while recording. Keep the `-wal` and `-shm` files with the database while open. Close all connections before moving the file.
+- **Effects and lifetimes.** The pure conversion function needs no storage capability. The writer declares `needs { WindowsSqlite }`. [Bound parameters](https://sqlite.org/c3ref/bind_blob.html) keep data separate from SQL. SQLite copies borrowed strings on bind. The read path uses `std.Unsafe` to copy the [current column's bytes](https://sqlite.org/c3ref/column_blob.html) before advancing. A `linear` writer must be consumed exactly once. `defer` closes its prepared statements and database on normal or error returns. `errdefer` rolls back a failed transaction.
+- **Consistency.** Each insert and removal of old rows share one transaction. SysMon only initializes an empty, unclaimed database and checks application ID `0x5359534D` and schema version 1 on reopen. Use a dedicated file and one writer. The retention calculation relies on consecutive IDs maintained by SysMon. Inspect the table read-only. A database failure ends the requested recording with exit code 1 and a diagnostic. Committed rows survive. The busy timeout is 250 ms. A slow disk can delay a refresh.
 
 ## GPU monitoring
 
@@ -242,7 +302,7 @@ For example, a kernel delta of 80 ticks, a user delta of 20 and an idle delta of
 
 - **Scope.** On machines with up to 64 logical processors, Windows sums their times. Above 64, the API covers the calling thread's primary processor group. SysMon checks [the active group count](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getactiveprocessorgroupcount) at startup and warns on stderr if multiple groups are active.
 - **Missing readings.** When the API returns zero, the collector immediately obtains [the Windows error code](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-getlasterror). The next successful read establishes a fresh baseline. The sampler rejects backwards counters, inconsistent idle time, a zero total or an overflowing sum. Invalid intervals consume a history slot and are excluded from the mean and peak.
-- **Timing.** The loop timestamps CPU, RAM, the network table, each drive, the GPU snapshot and each successful process time read separately with Blood's monotonic clock. CPU utilization and network rates cover their own preceding intervals. Memory and disk readings describe their respective calls. The loop sleeps for the requested interval minus the time spent since the CPU read. If output takes longer than the requested interval, the loop takes one fresh reading and resumes from that time. The in-memory history is a count-based window. The average is the arithmetic mean of valid percentages, with equal weight per sample.
+- **Timing.** The loop timestamps CPU, logical processors, RAM, the network table, each drive, the GPU snapshot, the process snapshot and each successful process time read separately with Blood's monotonic clock. CPU utilization and network rates cover their own preceding intervals. Memory and disk readings describe their respective calls. The loop sleeps for the requested interval minus the time spent since the CPU read. If output takes longer than the requested interval, the loop takes one fresh reading and resumes from that time. The in-memory history is a count-based window. The average is the arithmetic mean of valid percentages, with equal weight per sample.
 
 ## Source and Blood concepts
 
@@ -271,22 +331,31 @@ All files share `namespace sysmon`. Sibling `*_tests.blood` files are omitted fr
 | [src/platform/windows/gpu_counters.blood](src/platform/windows/gpu_counters.blood) | Query Windows GPU engine and memory counters and parse instance names. | [Queries, IDs and malformed names](src/platform/windows/gpu_counters_tests.blood) |
 | [src/core/gpu.blood](src/core/gpu.blood) | Match engine snapshots, group by processor and engine, and pair memory readings. | [Load properties, concurrency and errors](src/core/gpu_tests.blood) |
 | [src/ui/gpu.blood](src/ui/gpu.blood) | Render live and piped GPU readings. | [Labels, missing values and compact frames](src/ui/gpu_tests.blood) |
+| [src/core/history.blood](src/core/history.blood) | Convert one frame to a timestamped, serializable record and limit saved process ranks. | [Round trips, partial samples and generation](src/core/history_tests.blood) |
+| [src/platform/windows/sqlite_windows.blood](src/platform/windows/sqlite_windows.blood) | Bind Windows SQLite calls and copy text before the current row expires. | [Database tests](src/storage/history_store_tests.blood) |
+| [src/storage/history_store.blood](src/storage/history_store.blood) | Own the database, insert and prune atomically, and stream the most recent samples. | [Reopening, rollback and read-only access](src/storage/history_store_tests.blood) |
 | [src/core/sampler.blood](src/core/sampler.blood) | Coordinate all seven collectors, advance the baselines and summarize bounded CPU history. | [Gaps, eviction and scheduling](src/core/sampler_tests.blood) |
 | [src/ui/console.blood](src/ui/console.blood) and [Windows console detection](src/platform/windows/console_windows.blood) | Render the meters, physical counts and process address space, or fall back to plain lines. | [Formatting and missing data](src/ui/console_tests.blood) |
 
 **Ownership and borrowing.** The Windows memory collector owns a fresh buffer. `WindowsMemory.status(mut buffer)` borrows it exclusively for the duration of the call. The returned snapshot contains numbers, so it retains no reference to that buffer. The combined `SystemSample` moves as a single value. The sampler owns its CPU history, which `cpu_stats` borrows for reading.
 
-**Typed effects and failure handling.** `needs` makes each function's dependencies visible. `main` supplies `WindowsCpu`, `WindowsCores`, `WindowsMemory`, `WindowsDisk`, `WindowsNetwork`, `WindowsProcesses`, `WindowsGpu`, `WindowsGpuCounters`, `WindowsConsole` and `std.Unsafe` through `provide`. The math functions require no OS access. `MemoryReading` distinguishes a valid snapshot, a failed call with a Windows error code and invalid counts. CPU uses `Result` for OS errors and `Option` for invalid intervals. Output errors propagate with `fails { std.sys.IoError }` and `?`.
+**Typed effects and failure handling.** `needs` makes each function's dependencies visible. `main` supplies `WindowsCpu`, `WindowsCores`, `WindowsMemory`, `WindowsDisk`, `WindowsNetwork`, `WindowsProcesses`, `WindowsGpu`, `WindowsGpuCounters`, `WindowsConsole`, `WindowsSqlite` and `std.Unsafe` through `provide`. The math functions require no OS access. `MemoryReading` distinguishes a valid snapshot, a failed call with a Windows error code and invalid counts. CPU uses `Result` for OS errors and `Option` for invalid intervals. Output errors propagate with `fails { std.sys.IoError }` and `?`.
 
 **Disk ownership and effects.** The collector borrows a NUL-terminated UTF-16 root, such as `C:\`, for each Win32 call. The `@ptr` annotation passes the slice as a pointer without an extra length argument. Windows fills three distinct `mut u64` outputs. The owning `Vec<DiskVolume>` moves into the combined sample. The renderer borrows that list. A discovery error is represented by `Result`, while `DiskReading` separates valid capacity, an individual API failure and inconsistent measurements. Labels use `Option<str>` independently of capacity.
 
-**Native interoperability.** The [manifest](package.blood) lists 37 Win32 symbols and the `@indirect` capability. Blood's [FFI](https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/ffi.md) passes a mutable `@repr(C)` structure as a pointer. `MemoryStatusEx` contains two `u32` and seven `u64` fields in SDK order. Even the unused commit and reserved fields are needed for correct offsets and buffer size. `std.mem.size_of<MemoryStatusEx>()` supplies `dwLength`. Tests verify a size of 64 bytes and alignment of 8 on x64.
+**Native interoperability.** The [manifest](package.blood) lists 37 Win32 symbols, 15 SQLite symbols and the `@indirect` capability. Blood's [FFI](https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/ffi.md) passes a mutable `@repr(C)` structure as a pointer. `MemoryStatusEx` contains two `u32` and seven `u64` fields in SDK order. Even the unused commit and reserved fields are needed for correct offsets and buffer size. `std.mem.size_of<MemoryStatusEx>()` supplies `dwLength`. Tests verify a size of 64 bytes and alignment of 8 on x64.
 
 **Console output.** [GetStdHandle](https://learn.microsoft.com/en-us/windows/console/getstdhandle) and [GetConsoleMode](https://learn.microsoft.com/en-us/windows/console/getconsolemode) check for existing cursor-control support without altering terminal settings. [The interoperability test](src/platform/windows/interop_tests.blood) compares `GetCurrentProcessId` with Blood's PID wrapper.
 
 **Testing.** `std.Tape` generates counter components and byte counts. Properties check GPU load under changing timer offsets, CPU bounds and reconstructed busy time, RAM and disk bounds, quota handling and exact conservation of bytes. The network property verifies nonnegative rates and checks that doubling the elapsed time halves both rates for the same counter deltas. `Clock.Test` simulates refresh intervals and separate acquisition times. `Stdio.Capture` checks the terminal and plain-text formats, including partial failures. Run `blood guide testing`, `blood guide effects` and `blood guide ffi` for the pinned compiler's rules.
 
 ## Live validation
+
+### History checks
+
+On Windows 11 x64, two 60-frame recordings at a requested 100 ms interval took 7.2 and 7.5 seconds including startup. A separate SQLite 3.49.1 reader checked the live database four times. SysMon also read the last four records while the writer was active. With a retention limit of 12, the final IDs were 49 through 60. All 12 replayed JSON records matched the SQLite rows, and `PRAGMA integrity_check` returned `ok`.
+
+Reopening with a limit of four and writing two more samples retained IDs 59 through 62. Those new rows had null GPU, core and process data when those collectors were switched off. A competing write lock produced a diagnostic without appending a row. SysMon refused an unrelated database and left its bytes unchanged. An interrupted test writer left seven committed records. SysMon reopened the file and appended an eighth, preserving the previous seven. Blood tests also force a deletion failure to verify rollback of the matching insert.
 
 ### GPU checks
 
@@ -400,10 +469,10 @@ Inspect the native file with LLVM.
 
 ```powershell
 llvm-readobj --file-headers --coff-imports .\build\SysMon.exe |
-    Select-String 'Machine:|Subsystem:|KERNEL32.dll|GetSystemTimes|GlobalMemoryStatusEx|GetLastError|GetActiveProcessorGroupCount|GetConsoleMode|GetStdHandle|GetLogicalDrives|GetDiskFreeSpaceExW|GetDriveTypeW|GetVolumeInformationW|ThreadErrorMode|IPHLPAPI.dll|GetIfTable2|FreeMibTable|CreateToolhelp32Snapshot|Process32FirstW|Process32NextW|OpenProcess|GetProcessTimes|K32GetProcessMemoryInfo|GetExitCodeProcess|GetActiveProcessorCount|CloseHandle|GetConsoleScreenBufferInfo|GetModuleHandleW|GetProcAddress|D3DKMT|LocalAlloc|LocalFree|Pdh'
+    Select-String 'Machine:|Subsystem:|KERNEL32.dll|GetSystemTimes|GlobalMemoryStatusEx|GetLastError|GetActiveProcessorGroupCount|GetConsoleMode|GetStdHandle|GetLogicalDrives|GetDiskFreeSpaceExW|GetDriveTypeW|GetVolumeInformationW|ThreadErrorMode|IPHLPAPI.dll|GetIfTable2|FreeMibTable|CreateToolhelp32Snapshot|Process32FirstW|Process32NextW|OpenProcess|GetProcessTimes|K32GetProcessMemoryInfo|GetExitCodeProcess|GetActiveProcessorCount|CloseHandle|GetConsoleScreenBufferInfo|GetModuleHandleW|GetProcAddress|D3DKMT|LocalAlloc|LocalFree|Pdh|sqlite3'
 ```
 
-The verified executable reports AMD64 and the Windows console subsystem. The imports include the runtime lookup functions. The native processor query is resolved at startup when enabled. This build covers overall CPU, logical processors, memory, GPUs, disk capacity, network traffic and processes. Persistent storage and the GUI remain outside this phase.
+The verified executable reports AMD64 and the Windows console subsystem. The imports include the runtime lookup functions. The native processor query is resolved at startup when enabled. This build covers overall CPU, logical processors, memory, GPUs, disk capacity, network traffic and processes. SQLite recording is optional. Resource alerts and the graphical dashboard remain for later phases.
 
 ## Requirements
 
@@ -417,7 +486,7 @@ Blood is pre-alpha. Its [Windows guide](https://github.com/anomalyco/blood/blob/
 | [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio-2022) | Desktop development with C++, x64 MSVC tools, Windows 10 or 11 SDK | Build Tools 2022, MSVC 14.44.35207, SDK 10.0.26100.0 |
 | Shell | PowerShell 7 for these commands | 7.7.0 |
 
-The SDK supplies the Windows and UCRT import libraries. Blood uses LLVM and the MSVC toolchain to produce a native console executable. The built file imports `KERNEL32.dll`, `IPHLPAPI.dll`, `GDI32.dll`, `pdh.dll`, Windows runtime libraries and `VCRUNTIME140.dll`. If a destination machine lacks the latter, install Microsoft's [x64 Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). The executable was tested on this Windows 11 machine. Windows 10 and older CPUs remain untested.
+The SDK supplies the Windows and UCRT import libraries. Blood uses LLVM and the MSVC toolchain to produce a native console executable. The built file imports `KERNEL32.dll`, `IPHLPAPI.dll`, `GDI32.dll`, `pdh.dll`, `winsqlite3.dll`, Windows runtime libraries and `VCRUNTIME140.dll`. If a destination machine lacks the latter, install Microsoft's [x64 Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). The executable was tested on this Windows 11 machine. Windows 10 and older CPUs remain untested.
 
 ### Install on a fresh machine
 
@@ -451,4 +520,4 @@ The original template prints `hello from sysmon`. This project uses the manifest
 
 ## Later phases
 
-The compiler's `blood guide packages` lists `ui`, `ui.app`, `bsqlite` and `sql.sqlite`. The [UI manifest](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/package.blood) includes a Windows C host. [bsqlite](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/bsqlite/README.md) implements SQLite file access in Blood and documents Windows locking limits. Neither has been built or tested here. All collectors currently share one sampling loop. A slow device can delay a refresh. If this becomes a problem, evaluate scoped background tasks and preserve each collector’s timestamps.
+The compiler's `blood guide packages` lists `ui` and `ui.app`. The [UI manifest](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/package.blood) includes a Windows C host. The UI has not been built or tested here. All collectors currently share one sampling loop. A slow device can delay a refresh. If this becomes a problem, evaluate scoped background tasks and preserve each collector’s timestamps.

@@ -1,17 +1,18 @@
 namespace sysmon
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Json)
 priv struct GpuId {
     luid: u64
     physical: u32
 }
 
-@derive(Copy)
+@derive(Copy, std.Json)
 priv struct GpuCapacity {
     dedicated: u64
     shared: u64
 }
 
+@derive(std.Json)
 priv struct GpuAdapter {
     id: GpuId
     name: str
@@ -45,6 +46,7 @@ priv struct GpuCounters {
     error: Option<u32> = .None
 }
 
+@derive(std.Json)
 priv struct GpuReading {
     adapter: GpuAdapter
     percent: Option<f64>
