@@ -1,0 +1,109 @@
+namespace sysmon
+
+// tlhelp32.h PROCESSENTRY32W. The legacy heap ID is pointer-sized.
+@repr(C)
+priv struct ProcessEntry32W {
+    size: u32
+    usage: u32 = 0
+    pid: u32 = 0
+    heap_id: u64 = 0
+    module_id: u32 = 0
+    threads: u32 = 0
+    parent_pid: u32 = 0
+    priority: i32 = 0
+    flags: u32 = 0
+    executable: [u16; 260] = [0; 260]
+}
+
+// psapi.h PROCESS_MEMORY_COUNTERS_EX. SIZE_T is 64 bits on Windows x64.
+@repr(C)
+priv struct ProcessMemoryCountersEx {
+    size: u32
+    page_faults: u32 = 0
+    peak_working_set: u64 = 0
+    working_set: u64 = 0
+    peak_paged_pool: u64 = 0
+    paged_pool: u64 = 0
+    peak_nonpaged_pool: u64 = 0
+    nonpaged_pool: u64 = 0
+    pagefile: u64 = 0
+    peak_pagefile: u64 = 0
+    private_bytes: u64 = 0
+}
+
+@repr(transparent)
+@derive(Copy)
+priv struct ProcessHandle {
+    priv raw: u64
+}
+
+priv extern service WindowsProcesses {
+    fn snapshot(flags: u32, pid: u32) -> ProcessHandle = "CreateToolhelp32Snapshot"
+    fn first(snapshot: ProcessHandle, mut entry: ProcessEntry32W) -> i32 = "Process32FirstW"
+    fn next(snapshot: ProcessHandle, mut entry: ProcessEntry32W) -> i32 = "Process32NextW"
+    fn open(access: u32, inherit: i32, pid: u32) -> Option<ProcessHandle> = "OpenProcess"
+    fn times(handle: ProcessHandle, mut created: FileTime, mut exited: FileTime,
+        mut kernel: FileTime, mut user: FileTime) -> i32 = "GetProcessTimes"
+    fn memory(handle: ProcessHandle, mut data: ProcessMemoryCountersEx, size: u32) -> i32 = "K32GetProcessMemoryInfo"
+    fn exit_code(handle: ProcessHandle, mut code: u32) -> i32 = "GetExitCodeProcess"
+    fn processor_count(group: u16) -> u32 = "GetActiveProcessorCount"
+    fn close(handle: ProcessHandle) -> i32 = "CloseHandle"
+    fn last_error() -> u32 = "GetLastError"
+}
+
+priv fn close_process_handle(handle: ProcessHandle) needs { WindowsProcesses } {
+    let _ = WindowsProcesses.close(handle)
+}
+
+priv fn process_times(handle: ProcessHandle) -> Option<ProcessTimes> needs { WindowsProcesses, std.sys.Clock } {
+    let created = FileTime { low: 0, high: 0 }
+    let exited = created
+    let kernel = created
+    let user = created
+    if WindowsProcesses.times(handle, mut created, mut exited, mut kernel, mut user) == 0 { return .None }
+    let at_ns = std.sys.Clock.now()
+    .Some(ProcessTimes { created: ticks(created), kernel: ticks(kernel), user: ticks(user), at_ns })
+}
+
+priv fn process_memory(handle: ProcessHandle) -> Option<ProcessMemory> needs { WindowsProcesses } {
+    let size = std.mem.size_of<ProcessMemoryCountersEx>().to_u32()
+    let data = ProcessMemoryCountersEx { size }
+    if WindowsProcesses.memory(handle, mut data, size) == 0 { return .None }
+    .Some(ProcessMemory { working_set: data.working_set, private_bytes: data.private_bytes })
+}
+
+priv fn read_process(entry: ProcessEntry32W) -> ProcessInfo needs { WindowsProcesses, std.sys.Clock } {
+    let pid = entry.pid
+    let label = std.sys.utf16_slice_to_utf8(entry.executable) ?? ""
+    let name = if label.is_empty() { "PID $pid" } else { move label }
+    // PROCESS_QUERY_LIMITED_INFORMATION. A protected process still has a snapshot row.
+    let .Some(handle) = WindowsProcesses.open(0x1000, 0, pid) else {
+        let status: ProcessStatus = if WindowsProcesses.last_error() == 5 { .Denied } else { .Unknown }
+        return ProcessInfo { pid, name, status }
+    }
+    defer close_process_handle(handle)
+    let times = process_times(handle)
+    let memory = process_memory(handle)
+    let code: u32 = 0
+    let status: ProcessStatus = if WindowsProcesses.exit_code(handle, mut code) == 0 {
+        .Unknown
+    } else if code == 259 { .Active } else { .Exited } // STILL_ACTIVE
+    ProcessInfo { pid, name, status, times, memory }
+}
+
+priv fn read_processes() -> Result<Vec<ProcessInfo>, u32> needs { WindowsProcesses, std.sys.Clock } {
+    let snapshot = WindowsProcesses.snapshot(2, 0) // TH32CS_SNAPPROCESS
+    if snapshot.raw == std.u64.MAX { return .Err(WindowsProcesses.last_error()) }
+    defer close_process_handle(snapshot)
+    let entry = ProcessEntry32W { size: std.mem.size_of<ProcessEntry32W>().to_u32() }
+    let rows: Vec<ProcessInfo> = []
+    let found = WindowsProcesses.first(snapshot, mut entry)
+    while found != 0 {
+        // PID 0 represents idle time, already included in the system CPU calculation.
+        if entry.pid != 0 { rows.push(read_process(entry)) }
+        found = WindowsProcesses.next(snapshot, mut entry)
+    }
+    let code = WindowsProcesses.last_error()
+    if code != 18 { return .Err(code) } // ERROR_NO_MORE_FILES is normal completion.
+    .Ok(move rows)
+}

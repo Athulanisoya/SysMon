@@ -1,0 +1,85 @@
+namespace sysmon
+
+priv fn test_times(created: u64, kernel: u64, user: u64, at_ns: u64) -> ProcessTimes {
+    ProcessTimes { created, kernel, user, at_ns }
+}
+
+priv fn test_process(pid: u32, ws: u64, time: ProcessTimes) -> ProcessInfo {
+    ProcessInfo {
+        pid, name: "app$pid.exe", status: .Active, times: .Some(time),
+        memory: .Some(ProcessMemory { working_set: ws, private_bytes: 500 }),
+    }
+}
+
+test "process CPU uses kernel plus user time and the full logical capacity" {
+    let first = test_times(10, 20, 30, 100)
+    let second = test_times(10, 1_000_020, 1_500_030, 250_000_100)
+    assert process_cpu(first, second, 4) == .Some(25.0)
+    assert process_cpu(first, second, 1) == .Some(100.0)
+    assert process_cpu(first, test_times(10, 20, 30, 200), 1) == .Some(0.0)
+    assert process_cpu(first, test_times(10, 21, 30, 101), 1) == .Some(100.0)
+}
+
+test "process CPU rejects PID reuse gaps backwards counters and overflow" {
+    let first = test_times(10, 20, 30, 100)
+    assert process_cpu(first, test_times(11, 20, 30, 200), 1).is_none()
+    assert process_cpu(first, test_times(10, 19, 30, 200), 1).is_none()
+    assert process_cpu(first, test_times(10, 20, 29, 200), 1).is_none()
+    assert process_cpu(first, first, 1).is_none()
+    assert process_cpu(first, test_times(10, 20, 30, 99), 1).is_none()
+    assert process_cpu(first, test_times(10, 20, 30, 200), 0).is_none()
+    assert process_cpu(first, test_times(10, std.u64.MAX, 100, 200), 1).is_none()
+}
+
+test "process memory uses working set over physical RAM and survives missing system data" {
+    let memory = ProcessMemory { working_set: 25, private_bytes: 150 }
+    assert process_ram(.Some(memory), memory_reading(100, 30, 500, 400)) == .Some(25.0)
+    assert process_ram(.Some(memory), memory_reading(20, 2, 500, 400)).is_none()
+    assert process_ram(.Some(memory), .ReadFailed(5)).is_none()
+    assert process_ram(.None, memory_reading(100, 30, 500, 400)).is_none()
+}
+
+test "process sorting tracks hidden rows and ranks inaccessible processes last" {
+    let sampler = ProcessSampler { top: 1, sort: .Cpu, previous: Map.new() }
+    let first = test_times(7, 0, 0, 0)
+    let a = test_process(1, 10, first)
+    let b = test_process(2, 40, first)
+    let start = record_processes(mut sampler, .Ok([move a, move b]), 1, .Invalid)
+    assert start is .Ready { rows, .. } && rows[0].cpu.is_none() && rows[0].info.pid == 2
+    let faster = test_process(1, 10, test_times(7, 2, 0, 1000))
+    let slower = test_process(2, 40, test_times(7, 0, 0, 1000))
+    let denied = ProcessInfo { pid: 3, name: "hidden", status: .Denied }
+    let by_cpu = record_processes(mut sampler, .Ok([move denied, move slower, move faster]), 1, .Invalid)
+    assert by_cpu is .Ready { rows, .. } && rows[0].info.pid == 1 && rows[0].cpu == .Some(20.0)
+    assert by_cpu is .Ready { rows, .. } && rows[1].cpu == .Some(0.0) && rows[2].cpu.is_none()
+    sampler.sort = .Memory
+    let t = test_times(7, 2, 0, 2000)
+    let by_ram = record_processes(mut sampler, .Ok([test_process(5, 40, t), test_process(1, 10, t), test_process(2, 40, t)]), 1, .Invalid)
+    assert by_ram is .Ready { rows, .. } && rows[0].info.pid == 2 && rows[1].info.pid == 5
+}
+
+test "process sampler drops stale PIDs and starts fresh after a failed snapshot" {
+    let sampler = ProcessSampler { top: 1, sort: .Cpu, previous: Map.new() }
+    let first = test_times(7, 0, 0, 0)
+    let _ = record_processes(mut sampler, .Ok([test_process(1, 10, first)]), 1, .Invalid)
+    let error = record_processes(mut sampler, .Err(5), 1, .Invalid)
+    assert error is .Failed(5) && sampler.previous.is_empty()
+    let second = test_times(7, 1, 0, 1000)
+    let back = record_processes(mut sampler, .Ok([test_process(1, 10, second)]), 1, .Invalid)
+    assert back is .Ready { rows, .. } && rows[0].cpu.is_none()
+    let _ = record_processes(mut sampler, .Ok([]), 1, .Invalid)
+    assert sampler.previous.is_empty()
+}
+
+test "process CPU percentage is bounded and scales with logical processors" (seed: u64, mut t: std.Tape) {
+    let ns = t.uint_span(100, 60_000_000_000)
+    let kernel = t.uint_span(0, ns / 100)
+    let user = t.uint_span(0, ns / 100 - kernel)
+    let count = t.uint_span(1, 256).to_u32()
+    let before = test_times(7, 0, 0, 0)
+    let after = test_times(7, kernel, user, ns)
+    let single = process_cpu(before, after, count)
+    let double = process_cpu(before, after, count * 2)
+    assert single is .Some(p) && p >= 0.0 && p <= 100.0
+    assert single is .Some(a) && double is .Some(b) && a == 2.0 * b
+}

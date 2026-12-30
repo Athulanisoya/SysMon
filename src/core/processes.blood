@@ -1,0 +1,126 @@
+namespace sysmon
+
+@derive(Copy)
+priv struct ProcessTimes {
+    created: u64
+    kernel: u64
+    user: u64
+    at_ns: u64
+}
+
+@derive(Copy)
+priv struct ProcessMemory {
+    working_set: u64
+    private_bytes: u64
+}
+
+@derive(Copy, Eq)
+priv enum ProcessStatus {
+    Active
+    Exited
+    Denied
+    Unknown
+}
+
+priv struct ProcessInfo {
+    pid: u32
+    name: str
+    status: ProcessStatus
+    times: Option<ProcessTimes> = .None
+    memory: Option<ProcessMemory> = .None
+}
+
+@derive(Copy, Eq)
+priv enum ProcessSort { Cpu, Memory }
+
+priv struct ProcessSampler {
+    top: u64
+    sort: ProcessSort
+    previous: Map<u32, ProcessTimes>
+}
+
+priv struct ProcessReading {
+    info: ProcessInfo
+    cpu: Option<f64>
+    ram: Option<f64>
+}
+
+priv enum ProcessReport {
+    Disabled
+    Failed(u32)
+    Ready { rows: Vec<ProcessReading>, top: u64, sort: ProcessSort }
+}
+
+priv fn process_cpu(before: ProcessTimes, after: ProcessTimes, processors: u32) -> Option<f64> {
+    if processors == 0 || before.created != after.created || after.at_ns <= before.at_ns {
+        return .None
+    }
+    if after.kernel < before.kernel || after.user < before.user { return .None }
+    let kernel = after.kernel - before.kernel
+    let user = after.user - before.user
+    if user > std.u64.MAX - kernel { return .None }
+
+    // Each tick represents 100 ns on one logical processor. Account for the
+    // capacity of all processors and cap rounding spikes on short intervals.
+    let capacity = (after.at_ns - before.at_ns).to_f64() * processors.to_f64()
+    let percent = (kernel + user).to_f64() * 10_000.0 / capacity
+    if percent > 100.0 { return .Some(100.0) }
+    .Some(percent)
+}
+
+priv fn process_ram(memory: Option<ProcessMemory>, system: MemoryReading) -> Option<f64> {
+    if memory is .Some(m) && system is .Snapshot(s) && s.total > 0 && m.working_set <= s.total {
+        return .Some(100.0 * (m.working_set.to_f64() / s.total.to_f64()))
+    }
+    .None
+}
+
+// Missing measurements follow real zeros. Break CPU ties by resident bytes,
+// then use PID so equal readings do not shuffle with enumeration order.
+priv fn process_order(a: ProcessReading, b: ProcessReading, sort: ProcessSort) -> Ordering {
+    if sort == .Cpu {
+        let left = a.cpu ?? -1.0
+        let right = b.cpu ?? -1.0
+        if left > right { return .Less }
+        if left < right { return .Greater }
+    }
+    match (a.info.memory, b.info.memory) {
+        (.Some(x), .Some(y)) => {
+            if x.working_set != y.working_set { return y.working_set.cmp(x.working_set) }
+        },
+        (.Some(_), .None) => return .Less,
+        (.None, .Some(_)) => return .Greater,
+        _ => (),
+    }
+    a.info.pid.cmp(b.info.pid)
+}
+
+priv fn record_processes(mut sampler: ProcessSampler, move snapshot: Result<Vec<ProcessInfo>, u32>,
+    processors: u32, memory: MemoryReading) -> ProcessReport {
+    match move snapshot {
+        .Err(code) => {
+            sampler.previous.clear()
+            .Failed(code)
+        },
+        .Ok(entries) => {
+            let next = Map.with_capacity<u32, ProcessTimes>(entries.len())
+            let rows = Vec.with_capacity<ProcessReading>(entries.len())
+            for info in move entries {
+                let cpu: Option<f64> = .None
+                if info.times is .Some(now) {
+                    if sampler.previous.get_view(info.pid) is .Some(before) {
+                        cpu = process_cpu(before, now, processors)
+                    }
+                    next.insert(info.pid, now)
+                }
+                let ram = process_ram(info.memory, memory)
+                rows.push(ProcessReading { info, cpu, ram })
+            }
+            // Keep a baseline for every accessible PID, including those outside the top rows.
+            sampler.previous = move next
+            let sort = sampler.sort
+            rows.sort_by { a, b => process_order(a, b, sort) }
+            .Ready { rows, top: sampler.top, sort }
+        },
+    }
+}

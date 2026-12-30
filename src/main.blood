@@ -1,17 +1,22 @@
 namespace sysmon
 
-/// Watch CPU utilization, RAM, virtual address space, disk capacity and network traffic.
-@derive(Copy, cli.Command)
+/// Watch CPU, memory, disks, network traffic and the busiest Windows processes.
+@derive(cli.Command)
 @cli.Command(name: "SysMon", version: "0.1.0")
 priv struct Options {
     @cli.Command(short: "i", long: "interval-ms", default: "1000", help: "Refresh interval in milliseconds (100 to 60000)")
     interval_ms: u64
     @cli.Command(short: "n", help: "Stop after N intervals (default runs until Ctrl+C)")
     count: Option<u64>
+    @cli.Command(short: "t", default: "5", help: "Maximum process rows per sample (0 disables process monitoring)")
+    top: u64
+    @cli.Command(short: "s", default: "cpu", help: "Sort processes by cpu or memory (working set)")
+    sort: str
 }
 
-priv fn monitor(options: Options)
-    needs { WindowsCpu, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsConsole, std.Unsafe, std.sys.Clock, std.sys.Stdio }
+priv fn monitor(options: Options, sort: ProcessSort)
+    needs { WindowsCpu, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses,
+        WindowsConsole, std.Unsafe, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError } {
     let interval_ns = options.interval_ms * 1_000_000
     let limit = options.count ?? std.u64.MAX
@@ -29,22 +34,28 @@ priv fn monitor(options: Options)
     let baseline = NetworkBaseline { counters: Map.new() }
     let table = read_network()
     let initial = record_network(mut baseline, move table, std.sys.Clock.now())
-    let rows: u64 = 0
+    let processes = ProcessSampler { top: options.top, sort, previous: Map.new() }
+    let first_memory: MemoryReading = if redraw { read_memory() } else { .Invalid }
+    let first_report = sample_processes(mut processes, first_memory)
+    let screen = Screen { live: redraw }
     if interactive {
         let pid = std.os.current_pid()
         std.sys.Stdio.write_out("SysMon  |  PID $pid  |  ${options.interval_ms} ms  |  CPU window $HISTORY_SIZE  |  Ctrl+C to stop\n")?
         if redraw {
-            rows = write_frame("CPU  Measuring first interval...", read_memory(), read_disks(), initial, true, 0)?
+            screen.height = console_height()
+            screen.previous_rows = write_frame("CPU  Measuring first interval...", first_memory, read_disks(),
+                initial, first_report, screen)?
         } else {
             std.sys.Stdio.write_out("CPU  Measuring first interval...\n")?
         }
     }
     for _ in 0..limit {
         wait_for_sample(measured_at, interval_ns)
-        let sample = sample_system(mut sampler, mut baseline)
+        let sample = sample_system(mut sampler, mut baseline, mut processes)
         measured_at = sample.cpu_at_ns
         let cpu = cpu_line(sample.cpu, cpu_stats(sampler.history), redraw)
-        rows = write_frame(move cpu, sample.memory, sample.disks, sample.network, redraw, rows)?
+        if redraw { screen.height = console_height() }
+        screen.previous_rows = write_frame(move cpu, sample.memory, sample.disks, sample.network, sample.processes, screen)?
     }
 }
 
@@ -59,8 +70,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
             std.sys.Stdio.eprintln("--count must be positive")
             return 2
         }
-        provide { WindowsCpu, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsConsole, std.Unsafe } {
-            monitor(options)?
+        let sort: ProcessSort = match options.sort {
+            "cpu" => .Cpu,
+            "memory" => .Memory,
+            _ => {
+                std.sys.Stdio.eprintln("--sort must be cpu or memory")
+                return 2
+            },
+        }
+        provide { WindowsCpu, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses, WindowsConsole, std.Unsafe } {
+            monitor(options, sort)?
         }
         0
     } catch {

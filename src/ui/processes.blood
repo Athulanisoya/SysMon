@@ -1,0 +1,101 @@
+namespace sysmon
+
+priv fn process_status(status: ProcessStatus) -> str {
+    match status {
+        .Active => "Active",
+        .Exited => "Exited",
+        .Denied => "Denied",
+        .Unknown => "Unknown",
+    }
+}
+
+priv fn process_percent(value: Option<f64>) -> str {
+    if value is .Some(percent) { return percentage(percent) }
+    "N/A"
+}
+
+priv fn process_mib(bytes: u64) -> str {
+    std.text.fmt_f64_fixed(bytes.to_f64() / 1_048_576.0, 1)
+}
+
+priv struct ProcessColumns {
+    pid: str
+    cpu: str
+    ram: str
+    ws: str
+    private_size: str
+    status: str
+    name: str
+}
+
+priv fn process_columns(c: ProcessColumns) -> str {
+    let line = ""
+    let space = std.text.Char(32)
+    std.text.push_pad_start(mut line, c.pid, 10, space)
+    std.text.push_pad_start(mut line, c.cpu, 8, space)
+    std.text.push_pad_start(mut line, c.ram, 8, space)
+    line.push(" ")
+    std.text.push_pad_start(mut line, c.ws, 10, space)
+    line.push("  ")
+    std.text.push_pad_start(mut line, c.private_size, 11, space)
+    line.push("  ")
+    std.text.push_pad_end(mut line, c.status, 9, space)
+    if line.len() < 79 { line.push(fit_label(c.name, 79 - line.len())) }
+    line
+}
+
+priv fn process_line(row: ProcessReading, live: bool) -> str {
+    let pid = row.info.pid
+    let name = std.text.escape_term_hazards(row.info.name)
+    let cpu = process_percent(row.cpu)
+    let ram = process_percent(row.ram)
+    let status = process_status(row.info.status)
+    let (ws, private_size) = match row.info.memory {
+        .Some(data) => (process_mib(data.working_set), process_mib(data.private_bytes)),
+        .None => ("N/A", "N/A"),
+    }
+    if live {
+        return process_columns(ProcessColumns { pid: "$pid", cpu, ram, ws, private_size, status, name })
+    }
+    let sizes = if row.info.memory.is_some() {
+        "WS $ws MiB  Private $private_size MiB"
+    } else {
+        "WS N/A  Private N/A"
+    }
+    "PID $pid  $name  CPU $cpu  RAM $ram  $sizes  $status"
+}
+
+priv fn append_processes(mut lines: Vec<str>, report: ProcessReport, screen: Screen) {
+    match report {
+        .Disabled => (),
+        .Failed(code) => lines.push("Processes  N/A    Snapshot failed (Windows error $code)"),
+        .Ready { rows, top, sort } => {
+            let count = if top < rows.len() { top } else { rows.len() }
+            let order = if sort == .Cpu { "CPU" } else { "working set" }
+            // Reserve the app title, process title, column headings and cursor row.
+            if screen.live && screen.height > 0 {
+                let fixed = lines.len() + 4
+                let room = if screen.height > fixed { screen.height - fixed } else { 0 }
+                if count > room { count = room }
+            }
+            if rows.is_empty() {
+                lines.push("Processes  No processes found")
+                return
+            }
+            if count == 0 {
+                lines.push("Processes  ${rows.len()} found    Enlarge the terminal to see rows")
+                return
+            }
+            lines.push("Processes  $count of ${rows.len()}  by $order")
+            if screen.live {
+                lines.push(process_columns(ProcessColumns {
+                    pid: "PID", cpu: "CPU", ram: "RAM", ws: "WS MiB",
+                    private_size: "Private MiB", status: "Status", name: "Name",
+                }))
+            }
+            for i in 0..count {
+                lines.push(process_line(rows[i], screen.live))
+            }
+        },
+    }
+}

@@ -1,8 +1,8 @@
 # SysMon for Windows
 
-**Phase 2D · Live CPU, memory, disk and network monitoring**
+**Phase 3A · Live process and system monitoring**
 
-SysMon samples CPU time, physical RAM, local disk capacity and network traffic once per second by default. It also reports the virtual address space available to SysMon itself. The program uses Blood and Windows APIs directly, with no external packages, native shims, worker threads or data files.
+SysMon shows the five busiest Windows processes alongside CPU, physical RAM, disk capacity, network traffic and SysMon's own virtual address space. It refreshes once per second by default. Use `--sort memory` to find the largest working sets. The program uses Blood and Windows APIs directly, with no external packages, native shims, worker threads or data files.
 
 ## Run the monitor
 
@@ -12,7 +12,7 @@ From the project root in PowerShell, run the built executable. Press **Ctrl+C** 
 .\build\SysMon.exe
 ```
 
-On a Windows terminal with virtual terminal processing enabled, memory, disk and cumulative network counts appear immediately. CPU utilization and network speeds need two reads and appear after one interval. Use at least 80 columns and enough height for one row per volume and two rows per active network interface. For a smaller terminal, use the pipeline below.
+On a Windows terminal with virtual terminal processing enabled, memory, disk and cumulative network counts appear immediately. CPU percentages and network speeds appear after one interval. Use at least 80 columns. The process list fits the space below the system metrics using [the current console window height](https://learn.microsoft.com/en-us/windows/console/getconsolescreenbufferinfo). Enlarge the terminal or pipe the output to see more rows.
 
 ```text
 SysMon  |  PID 30760  |  250 ms  |  CPU window 60  |  Ctrl+C to stop
@@ -22,19 +22,27 @@ SysMon virtual  131067.918 GiB available / 131072.000 GiB total
 Disk C: System [####----]  49.5%  Used 234.83/474.53 GiB  Avail 239.70 GiB
 Network  Ethernet  Download 2.00 MiB/s  Upload 64.00 KiB/s
          Received 384.00 MiB  Sent 16.00 MiB  Total 400.00 MiB
+Processes  2 of 180  by CPU
+       PID     CPU     RAM     WS MiB  Private MiB  Status   Name
+      4280   12.5%    2.1%      500.0        635.0  Active   Example.exe
+      9056    3.1%    0.5%      120.0         95.0  Active   Editor.exe
 ```
 
-This example uses a 250 ms interval and illustrative drive and network readings. CPU average and peak cover the last 60 intervals. RAM and disk figures show used / total and available space. Each value is rounded independently, so displayed parts can differ from the displayed total by 0.01 GiB.
+This illustrative example uses `--interval-ms 250 --top 2`. CPU average and peak cover the last 60 intervals. RAM and disk figures show used / total and available space. Each value is rounded independently, so displayed parts can differ from the displayed total by 0.01 GiB.
 
 | Option | Meaning |
 | --- | --- |
 | `-i`, `--interval-ms` | Milliseconds between samples, from 100 to 60000 inclusive. Default 1000. |
 | `-n`, `--count` | Stop after a positive number of intervals. Omit for continuous monitoring. The baseline is excluded. Missing intervals count toward the limit. |
+| `-t`, `--top` | Maximum process rows per interval. Default 5. Use 0 to disable process collection and retain the earlier system-only output. |
+| `-s`, `--sort` | Rank by `cpu` (default) or `memory` (working set), largest first. |
 | `-h`, `--help` | Show all options and exit. |
 
 ```powershell
-.\build\SysMon.exe --interval-ms 250 --count 8
-.\build\SysMon.exe -i 1000 -n 5 | ForEach-Object { $_ }
+.\build\SysMon.exe --interval-ms 250 --count 8 --top 2
+.\build\SysMon.exe --sort memory --top 10
+.\build\SysMon.exe -i 1000 -n 5 -s cpu -t 20 | ForEach-Object { $_ }
+.\build\SysMon.exe --top 0 --count 3
 ```
 
 Pipes, files and consoles without virtual terminal support receive one combined line per interval without cursor controls. Exit code 0 means completion or a closed output pipe, 1 means an output failure, and 2 means a usage error. If a collector fails, its fields show `N/A` with a reason. The other collectors keep reporting, and SysMon retries on the next interval.
@@ -49,7 +57,7 @@ Use PowerShell 7 beside [package.blood](package.blood). If a terminal predates t
 $env:Path = "$env:LOCALAPPDATA\Programs\Blood-0.0.26\bin;$env:ProgramFiles\LLVM\bin;$env:Path"
 ```
 
-The following commands stop on the first failed build step. Expect 53 tests per suite, 1,024 generated cases each for CPU, RAM, disk and network properties, a successful check and three combined readings. Lint exits successfully with one advisory about the size of the native network row. The network section explains why.
+The following commands stop on the first failed build step. Expect 67 tests per suite, 1,024 generated cases each for CPU, RAM, disk, network and process properties, a successful check and three combined readings. Lint exits successfully with one advisory about the size of the native network row. The network section explains why.
 
 ```powershell
 New-Item -ItemType Directory -Force -Path .\build | Out-Null
@@ -65,6 +73,42 @@ blood test &&
 ```
 
 For a quick iteration, run `blood test` and `blood run -- --interval-ms 250 --count 6`. Use `blood test --list` to see the individual tests.
+
+## How process monitoring works
+
+[CreateToolhelp32Snapshot](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/nf-tlhelp32-createtoolhelp32snapshot) captures the process list once per refresh. [Process32FirstW](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/nf-tlhelp32-process32firstw) and [Process32NextW](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/nf-tlhelp32-process32nextw) read the PID and executable name. SysMon skips PID 0 because it represents idle time. It opens each other process with [limited query access](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocess). Protected processes may deny access. SysMon keeps their names and PIDs in the list, shows `N/A` for missing measurements and makes no attempt to elevate privileges.
+
+| Column | Meaning |
+| --- | --- |
+| PID and Name | Windows process ID and executable name. The live view shortens long names at Unicode character boundaries. Plain output retains the full escaped name. |
+| CPU | Share of total logical processor capacity over this process's most recent interval. A process fully occupying one of eight logical processors uses about 12.5%. |
+| RAM | Working set as a percentage of total physical RAM. If system memory data is missing, the working set and private bytes remain available. |
+| WS MiB | Current working set, including shared resident pages. Summing working sets may count the same pages multiple times. |
+| Private MiB | Private committed memory. Some committed pages can be outside the resident working set. Both memory columns come from [GetProcessMemoryInfo](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getprocessmemoryinfo) using [extended counters](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex). |
+| Status | `Active` or `Exited` from [GetExitCodeProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getexitcodeprocess), `Denied` for access denial, or `Unknown` if status could not be read. A process can exit between enumeration and inspection. |
+
+`Active` means Windows returned `STILL_ACTIVE`. It says nothing about application responsiveness, suspension or whether a thread is executing right now. Windows also documents an ambiguity if an application exits with code 259.
+
+### CPU measurement and sorting
+
+[GetProcessTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes) supplies creation time and cumulative kernel and user times in 100 ns ticks. Each successful call gets a separate monotonic timestamp. SysMon matches the PID and creation time before subtracting counts. This prevents a replacement process from inheriting the last process's CPU usage when Windows recycles its PID.
+
+```text
+busy_ns     = (delta_kernel_ticks + delta_user_ticks) × 100
+capacity_ns = elapsed_ns × active_logical_processors
+CPU %       = 100 × busy_ns / capacity_ns
+```
+
+The denominator uses [GetActiveProcessorCount](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getactiveprocessorcount) across all processor groups. On systems with multiple groups, the existing system CPU meter has a narrower scope. A new process, unavailable processor count, missing read, backwards counter, overflowing sum or nonpositive interval yields `N/A`. Short-interval accounting spikes are capped at 100%. A failed snapshot clears the baseline and leaves all four other collectors running.
+
+`--sort cpu` ranks the unrounded CPU percentages, breaking ties by working set. `--sort memory` ranks resident bytes. Both put unavailable measurements after valid zeros and use ascending PID to settle remaining ties. The initial CPU view uses the working-set tie breaker until the second reading. The monitor tracks all readable processes even when only a few rows fit. The `N of M` heading gives the displayed count and the full snapshot count after excluding PID 0.
+
+### Blood concepts in the process collector
+
+- **Native records and effects.** Blood passes `mut` records with `@repr(C)` to Win32. The x64 SDK and tests agree on 568 bytes for [PROCESSENTRY32W](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/ns-tlhelp32-processentry32w) and 80 bytes for the extended memory counters. `WindowsProcesses` and `std.sys.Clock` appear in the collector's `needs` clause. The process collector requires no raw pointer arithmetic, extra package or C shim.
+- **Ownership and cleanup.** Each successful open schedules [CloseHandle](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-closehandle) with `defer`. The process handle closes before the next row, and the snapshot closes when enumeration ends. `record_processes` consumes the vector with `move`, borrows the previous counters through `get_view`, and replaces the map with just this sample's valid timings. The renderer borrows the sorted rows.
+- **Missing data and tests.** `Option` keeps a missing CPU percentage distinct from 0%. `ProcessReport` distinguishes disabled collection, a failed snapshot and a complete list with potentially partial rows. Sorting and percentage calculations are independent of Windows. Generated tests verify CPU bounds and the effect of doubling logical processor capacity.
+- **Scheduling.** Process reads follow the disk measurements in the same sampling loop. Separate per-process timestamps account for differences in enumeration order and duration. Short-lived processes can fall entirely between snapshots. The `--top` setting limits rendering, and `--top 0` also avoids the cost of enumeration.
 
 ## How network monitoring works
 
@@ -84,7 +128,7 @@ upload   = (current_sent - previous_sent) / seconds
 
 For example, 524,288 new bytes over 250 ms give 2.00 MiB/s. Subtracting the 64-bit counters before converting to `f64` preserves small differences even above 2⁵³. If a refresh runs late, the denominator grows with the actual elapsed time.
 
-A new or returning adapter starts with totals and `N/A` rates. The same applies if time fails to advance or either counter decreases. The next good pair restores rates. Unchanged counters over a positive interval produce `0.00 B/s`. A failed table read reports its Windows status and clears the previous counters. An empty table reports no active interfaces. CPU, memory and disk continue in both cases.
+A new or returning adapter starts with totals and `N/A` rates. The same applies if time fails to advance or either counter decreases. The next good pair restores rates. Unchanged counters over a positive interval produce `0.00 B/s`. A failed table read reports its Windows status and clears the previous counters. An empty table reports no active interfaces. CPU, memory, disk and process monitoring continue in both cases.
 
 ### Blood concepts in the network collector
 
@@ -134,7 +178,7 @@ For example, a kernel delta of 80 ticks, a user delta of 20 and an idle delta of
 
 - **Scope.** On machines with up to 64 logical processors, Windows sums their times. Above 64, the API covers the calling thread's primary processor group. SysMon checks [the active group count](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getactiveprocessorgroupcount) at startup and warns on stderr if multiple groups are active.
 - **Missing readings.** When the API returns zero, the collector immediately obtains [the Windows error code](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-getlasterror). The next successful read establishes a fresh baseline. The sampler rejects backwards counters, inconsistent idle time, a zero total or an overflowing sum. Invalid intervals consume a history slot and are excluded from the mean and peak.
-- **Timing.** The loop timestamps CPU, RAM, the network table and each drive separately with Blood's monotonic clock. CPU utilization and network rates cover their own preceding intervals. Memory and disk readings describe their respective calls. The loop sleeps for the requested interval minus the time spent since the CPU read. If output takes longer than the requested interval, the loop takes one fresh reading and resumes from that time. The in-memory history is a count-based window. The average is the arithmetic mean of valid percentages, with equal weight per sample.
+- **Timing.** The loop timestamps CPU, RAM, the network table, each drive and each successful process time read separately with Blood's monotonic clock. CPU utilization and network rates cover their own preceding intervals. Memory and disk readings describe their respective calls. The loop sleeps for the requested interval minus the time spent since the CPU read. If output takes longer than the requested interval, the loop takes one fresh reading and resumes from that time. The in-memory history is a count-based window. The average is the arithmetic mean of valid percentages, with equal weight per sample.
 
 ## Source and Blood concepts
 
@@ -153,22 +197,44 @@ All files share `namespace sysmon`. Sibling `*_tests.blood` files are omitted fr
 | [src/platform/windows/network_windows.blood](src/platform/windows/network_windows.blood) | Read and release the Windows interface table. | [Native layout, filtering, aliases and a live read](src/platform/windows/network_windows_tests.blood) |
 | [src/core/network.blood](src/core/network.blood) | Match counters, calculate rates and sum interface traffic. | [Elapsed time, resets, reconnects and generated properties](src/core/network_tests.blood) |
 | [src/ui/network.blood](src/ui/network.blood) | Format names, speeds, totals and errors. | [Units, overflow and changing interface counts](src/ui/network_tests.blood) |
-| [src/core/sampler.blood](src/core/sampler.blood) | Timestamp the four collectors, advance CPU and network baselines and summarize bounded CPU history. | [Gaps, eviction and scheduling](src/core/sampler_tests.blood) |
+| [src/platform/windows/processes_windows.blood](src/platform/windows/processes_windows.blood) | Enumerate processes, read times, memory and status, and release handles. | [Windows layouts and live process checks](src/platform/windows/processes_windows_tests.blood) |
+| [src/core/processes.blood](src/core/processes.blood) | Match PIDs and creation times, compute CPU and RAM shares and sort readings. | [PID reuse, sorting, invalid data and CPU properties](src/core/processes_tests.blood) |
+| [src/ui/processes.blood](src/ui/processes.blood) | Render aligned live rows and labeled plain output. | [Unicode names, resizing and failures](src/ui/processes_tests.blood) |
+| [src/core/sampler.blood](src/core/sampler.blood) | Coordinate all five collectors, advance the baselines and summarize bounded CPU history. | [Gaps, eviction and scheduling](src/core/sampler_tests.blood) |
 | [src/ui/console.blood](src/ui/console.blood) and [Windows console detection](src/platform/windows/console_windows.blood) | Render the meters, physical counts and process address space, or fall back to plain lines. | [Formatting and missing data](src/ui/console_tests.blood) |
 
 **Ownership and borrowing.** The Windows memory collector owns a fresh buffer. `WindowsMemory.status(mut buffer)` borrows it exclusively for the duration of the call. The returned snapshot contains numbers, so it retains no reference to that buffer. The combined `SystemSample` moves as a single value. The sampler owns its CPU history, which `cpu_stats` borrows for reading.
 
-**Typed effects and failure handling.** `needs` makes each function's dependencies visible. `main` supplies `WindowsCpu`, `WindowsMemory`, `WindowsDisk`, `WindowsNetwork`, `WindowsConsole` and `std.Unsafe` through `provide`. The math functions require no OS access. `MemoryReading` distinguishes a valid snapshot, a failed call with a Windows error code and invalid counts. CPU uses `Result` for OS errors and `Option` for invalid intervals. Output errors propagate with `fails { std.sys.IoError }` and `?`.
+**Typed effects and failure handling.** `needs` makes each function's dependencies visible. `main` supplies `WindowsCpu`, `WindowsMemory`, `WindowsDisk`, `WindowsNetwork`, `WindowsProcesses`, `WindowsConsole` and `std.Unsafe` through `provide`. The math functions require no OS access. `MemoryReading` distinguishes a valid snapshot, a failed call with a Windows error code and invalid counts. CPU uses `Result` for OS errors and `Option` for invalid intervals. Output errors propagate with `fails { std.sys.IoError }` and `?`.
 
 **Disk ownership and effects.** The collector borrows a NUL-terminated UTF-16 root, such as `C:\`, for each Win32 call. The `@ptr` annotation passes the slice as a pointer without an extra length argument. Windows fills three distinct `mut u64` outputs. The owning `Vec<DiskVolume>` moves into the combined sample. The renderer borrows that list. A discovery error is represented by `Result`, while `DiskReading` separates valid capacity, an individual API failure and inconsistent measurements. Labels use `Option<str>` independently of capacity.
 
-**Native interoperability.** The [manifest](package.blood) lists 15 Win32 symbols. Blood's [FFI](https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/ffi.md) passes a mutable `@repr(C)` structure as a pointer. `MemoryStatusEx` contains two `u32` and seven `u64` fields in SDK order. Even the unused commit and reserved fields are needed for correct offsets and buffer size. `std.mem.size_of<MemoryStatusEx>()` supplies `dwLength`. Tests verify a size of 64 bytes and alignment of 8 on x64.
+**Native interoperability.** The [manifest](package.blood) lists 25 Win32 symbols. Blood's [FFI](https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/ffi.md) passes a mutable `@repr(C)` structure as a pointer. `MemoryStatusEx` contains two `u32` and seven `u64` fields in SDK order. Even the unused commit and reserved fields are needed for correct offsets and buffer size. `std.mem.size_of<MemoryStatusEx>()` supplies `dwLength`. Tests verify a size of 64 bytes and alignment of 8 on x64.
 
 **Console output.** [GetStdHandle](https://learn.microsoft.com/en-us/windows/console/getstdhandle) and [GetConsoleMode](https://learn.microsoft.com/en-us/windows/console/getconsolemode) check for existing cursor-control support without altering terminal settings. [The interoperability test](src/platform/windows/interop_tests.blood) compares `GetCurrentProcessId` with Blood's PID wrapper.
 
 **Testing.** `std.Tape` generates counter components and byte counts. Properties check CPU bounds and reconstructed busy time, RAM and disk bounds, quota handling and exact conservation of bytes. The network property verifies nonnegative rates and checks that doubling the elapsed time halves both rates for the same counter deltas. `Clock.Test` simulates refresh intervals and separate acquisition times. `Stdio.Capture` checks the terminal and plain-text formats, including partial failures. Run `blood guide testing`, `blood guide effects` and `blood guide ffi` for the pinned compiler's rules.
 
 ## Live validation
+
+### Process checks
+
+On Windows 11 x64, a 40-sample run at 250 ms verified CPU order for 14,082 process rows. For 7,202 rows with readable memory, the displayed RAM percentage agreed with the working set divided by Windows' physical memory total within the display rounding tolerance. Restricted rows remained visible. While the monitor was running, 39 checks of its own Windows process showed 64 open handles throughout. The mean reported CPU usage was 0.32% against 0.29% calculated from Windows processor time. Mean absolute differences were 0.014 MiB for working set and 0.033 MiB for private memory. The two measurements were taken at slightly different times.
+
+A separate 30-sample run at 100 ms verified working-set order across 10,350 rows and matched the PowerShell host's identity and active status in every sample. These figures describe one machine and workload.
+
+To compare the largest readable working sets, run these commands in PowerShell. Compare matching PIDs because processes can start, exit or change rank between calls.
+
+```powershell
+.\build\SysMon.exe --sort memory --top 5 --count 1 | ForEach-Object { $_ }
+Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 Id, ProcessName,
+    @{Name='WS MiB'; Expression={[math]::Round($_.WorkingSet64 / 1MB, 1)}},
+    @{Name='Private MiB'; Expression={[math]::Round($_.PrivateMemorySize64 / 1MB, 1)}}
+```
+
+PowerShell's `CPU` field is cumulative processor time in seconds. To compare a percentage, subtract successive `TotalProcessorTime` readings for the same process, then divide by elapsed seconds and logical processor count and multiply by 100.
+
+### Network, disk, memory and CPU checks
 
 The Phase 2D Windows x64 build completed 100 combined readings in 11.0 seconds including startup at a requested 100 ms interval. The six adapters matched the active list from `Get-NetAdapter -IncludeHidden`. All 600 interface totals and 100 combined totals matched the exact byte counts. For the two visible adapters, all 200 pairs of counters fell between the `Get-NetAdapterStatistics` readings taken immediately before and after the run. For 124 nonzero rate observations, dividing transferred bytes by displayed rates gave a mean interval of 100.47 ms. Rounding affects this estimate. Adapter resets and reconnects were exercised with deterministic test inputs.
 
@@ -234,10 +300,10 @@ Inspect the native file with LLVM.
 
 ```powershell
 llvm-readobj --file-headers --coff-imports .\build\SysMon.exe |
-    Select-String 'Machine:|Subsystem:|KERNEL32.dll|GetSystemTimes|GlobalMemoryStatusEx|GetLastError|GetActiveProcessorGroupCount|GetConsoleMode|GetStdHandle|GetLogicalDrives|GetDiskFreeSpaceExW|GetDriveTypeW|GetVolumeInformationW|ThreadErrorMode|IPHLPAPI.dll|GetIfTable2|FreeMibTable'
+    Select-String 'Machine:|Subsystem:|KERNEL32.dll|GetSystemTimes|GlobalMemoryStatusEx|GetLastError|GetActiveProcessorGroupCount|GetConsoleMode|GetStdHandle|GetLogicalDrives|GetDiskFreeSpaceExW|GetDriveTypeW|GetVolumeInformationW|ThreadErrorMode|IPHLPAPI.dll|GetIfTable2|FreeMibTable|CreateToolhelp32Snapshot|Process32FirstW|Process32NextW|OpenProcess|GetProcessTimes|K32GetProcessMemoryInfo|GetExitCodeProcess|GetActiveProcessorCount|CloseHandle|GetConsoleScreenBufferInfo'
 ```
 
-The verified executable reports AMD64 and the Windows console subsystem. This build covers aggregate CPU, memory, disk capacity and network traffic. Per-core sampling, process and GPU monitoring, persistent storage and the GUI remain outside this phase.
+The verified executable reports AMD64 and the Windows console subsystem. This build covers aggregate CPU, memory, disk capacity, network traffic and processes. Per-core sampling, GPU monitoring, persistent storage and the GUI remain outside this phase.
 
 ## Requirements
 

@@ -10,11 +10,19 @@ priv struct SystemSample {
     network: Result<Vec<NetworkReading>, u32>
     network_at_ns: u64
     disks: Result<Vec<DiskVolume>, u32>
+    processes: ProcessReport
 }
 
-// Read the clock after each acquisition. CPU and network have separate intervals.
-priv fn sample_system(mut sampler: CpuSampler, mut baseline: NetworkBaseline) -> SystemSample
-    needs { WindowsCpu, WindowsMemory, WindowsNetwork, WindowsDisk, std.Unsafe, std.sys.Clock } {
+priv fn sample_processes(mut sampler: ProcessSampler, memory: MemoryReading) -> ProcessReport
+    needs { WindowsProcesses, std.sys.Clock } {
+    if sampler.top == 0 { return .Disabled }
+    let processors = WindowsProcesses.processor_count(std.u16.MAX) // ALL_PROCESSOR_GROUPS
+    record_processes(mut sampler, read_processes(), processors, memory)
+}
+
+// CPU, network and individual processes have separate measurement intervals.
+priv fn sample_system(mut sampler: CpuSampler, mut baseline: NetworkBaseline, mut processes: ProcessSampler) -> SystemSample
+    needs { WindowsCpu, WindowsMemory, WindowsNetwork, WindowsDisk, WindowsProcesses, std.Unsafe, std.sys.Clock } {
     let counters = read_cpu()
     let cpu_at_ns = std.sys.Clock.now()
     let memory = read_memory()
@@ -23,7 +31,9 @@ priv fn sample_system(mut sampler: CpuSampler, mut baseline: NetworkBaseline) ->
     let network_at_ns = std.sys.Clock.now()
     let network = record_network(mut baseline, move table, network_at_ns)
     let cpu = record_cpu(mut sampler, counters, cpu_at_ns)
-    SystemSample { cpu, cpu_at_ns, memory, memory_at_ns, network, network_at_ns, disks: read_disks() }
+    let disks = read_disks()
+    let report = sample_processes(mut processes, memory)
+    SystemSample { cpu, cpu_at_ns, memory, memory_at_ns, network, network_at_ns, disks, processes: report }
 }
 
 @derive(Copy)

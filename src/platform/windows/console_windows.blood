@@ -6,9 +6,31 @@ priv struct ConsoleHandle {
     priv raw: u64
 }
 
+@repr(C)
+@derive(Copy)
+priv struct ScreenBufferInfo {
+    size: [i16; 2] = [0; 2]
+    cursor: [i16; 2] = [0; 2]
+    attributes: u16 = 0
+    left: i16 = 0
+    top: i16 = 0
+    right: i16 = 0
+    bottom: i16 = 0
+    maximum: [i16; 2] = [0; 2]
+}
+
 priv extern service WindowsConsole {
     fn standard_handle(which: u32) -> Option<ConsoleHandle> = "GetStdHandle"
     fn mode(handle: ConsoleHandle, mut flags: u32) -> i32 = "GetConsoleMode"
+    fn info(handle: ConsoleHandle, mut buffer: ScreenBufferInfo) -> i32 = "GetConsoleScreenBufferInfo"
+}
+
+priv fn console_height() -> u64 needs { WindowsConsole } {
+    let .Some(handle) = WindowsConsole.standard_handle(std.u32.MAX - 10) else { return 0 }
+    let info = ScreenBufferInfo {}
+    if handle.raw == std.u64.MAX || WindowsConsole.info(handle, mut info) == 0 { return 0 }
+    if info.top < 0 || info.bottom < info.top { return 0 }
+    info.bottom.to_u64() - info.top.to_u64() + 1
 }
 
 // Leave console settings alone. Only use cursor movement if already supported.

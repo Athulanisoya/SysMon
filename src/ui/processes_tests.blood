@@ -1,0 +1,62 @@
+namespace sysmon
+
+priv fn example_process(pid: u32) -> ProcessReading {
+    let info = ProcessInfo {
+        pid, name: "Example.exe", status: .Active,
+        memory: .Some(ProcessMemory { working_set: 4_194_304, private_bytes: 1_572_864 }),
+    }
+    ProcessReading { info, cpu: .Some(12.5), ram: .Some(1.0) }
+}
+
+test "process rows distinguish working set private bytes and unknown data" {
+    let row = example_process(42)
+    assert process_line(row, false) == "PID 42  Example.exe  CPU 12.5%  RAM 1.0%  WS 4.0 MiB  Private 1.5 MiB  Active"
+    let limited = ProcessInfo { pid: 5, name: "Service.exe", status: .Denied }
+    let partial = ProcessReading { info: limited, cpu: .None, ram: .None }
+    assert process_line(partial, false) == "PID 5  Service.exe  CPU N/A  RAM N/A  WS N/A  Private N/A  Denied"
+    assert process_status(.Unknown) == "Unknown" && process_status(.Exited) == "Exited"
+}
+
+test "process display escapes controls and shortens only the live Unicode name" {
+    let row = example_process(std.u32.MAX)
+    row.info.name = "test\n\r${std.text.repeat("資料", 15)}.exe"
+    let line = process_line(row, true)
+    assert std.text.str_width(line) < 80 && line.contains("…")
+    assert !line.contains("\n") && !line.contains("\r") && line.contains("4294967295")
+    let plain = process_line(row, false)
+    assert plain.contains("test\\n\\r") && plain.contains(".exe") && !plain.contains("…")
+}
+
+test "process view caps rows for a short terminal but honors the requested count in a pipe" {
+    assert std.mem.size_of<ScreenBufferInfo>() == 22
+    let report = ProcessReport.Ready {
+        rows: [example_process(7), example_process(8), example_process(9)], top: 2, sort: .Cpu,
+    }
+    let lines: Vec<str> = ["CPU"]
+    append_processes(mut lines, report, Screen { live: true, height: 6 })
+    assert lines.len() == 4 && lines[1].contains("1 of 3")
+    assert lines[2].contains("WS MiB") && lines[3].contains("Example.exe")
+    lines.clear()
+    append_processes(mut lines, report, Screen { live: false, height: 1 })
+    assert lines.len() == 3 && lines[0].contains("2 of 3") && lines[2].starts_with("PID 8 ")
+    lines.clear()
+    append_processes(mut lines, report, Screen { live: true, height: 4 })
+    assert lines.len() == 1 && lines[0].contains("Enlarge")
+}
+
+test "process snapshot errors preserve other metrics and clear stale process rows" {
+    provide { std.sys.Stdio.Capture } {
+        let report = ProcessReport.Ready { rows: [example_process(7)], top: 5, sort: .Memory }
+        let live = Screen { live: true }
+        live.previous_rows = write_frame("CPU", .Invalid, .Ok([]), .Ok([]), report, live)?
+        assert live.previous_rows == 8
+        std.sys.Stdio.Capture.clear_stdout()
+        let memory = memory_reading(8, 4, 16, 10)
+        let count = write_frame("CPU  4.0%", memory, .Ok([test_volume()]), .Ok([]), .Failed(5), live)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert count == 6 && out.contains("[8A") && out.ends_with("[2A")
+        assert out.contains("CPU  4.0%") && out.contains("RAM  [##########----------]  50.0%")
+        assert out.contains("Disk C: Data")
+        assert out.contains("Network  ") && out.contains("Processes  N/A    Snapshot failed (Windows error 5)")
+    }
+}

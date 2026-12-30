@@ -4,6 +4,7 @@ test "default refresh is one second and the monitor runs continuously" {
     let options = cli.parse<Options>([])?
     assert options.interval_ms == 1000
     assert options.count.is_none()
+    assert options.top == 5 && options.sort == "cpu"
 }
 
 test "finite monitor writes one line per interval without waiting in real time" {
@@ -22,6 +23,7 @@ test "finite monitor writes one line per interval without waiting in real time" 
             assert row.contains("  |  SysMon virtual  ")
             assert row.contains("  |  Disk ")
             assert row.contains("  |  Network ")
+            assert row.contains("  |  Processes  ") && row.contains("  by CPU  |  PID ")
         }
         assert !output.contains("\r")
     }
@@ -67,5 +69,32 @@ test "interactive mode shows the PID and waits for a baseline" {
         assert output.contains("PID $pid")
         assert output.contains("Measuring first interval")
         assert output.ends_with("\n")
+    }
+}
+
+test "process CLI accepts memory sort and limits plain output to one row" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test } {
+        for arg in ["--sort", "memory", "--top", "1", "-n", "1"] {
+            std.sys.Env.Test.push_arg(arg)
+        }
+        assert main() == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.lines().len() == 1 && out.contains("Processes  1 of ") && out.contains("  by working set")
+        assert out.contains("  |  PID ") && out.contains("  WS ") && out.contains("  Private ")
+    }
+}
+
+test "process CLI skips collection with top zero and rejects invalid sorting or limits" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test } {
+        for arg in ["-s", "bogus", "-n", "1"] { std.sys.Env.Test.push_arg(arg) }
+        assert main() == 2
+        std.sys.Env.Test.clear_args()
+        for arg in ["-t", "-1", "-n", "1"] { std.sys.Env.Test.push_arg(arg) }
+        assert main() == 2 && std.sys.Clock.Test.reading() == 0
+        std.sys.Env.Test.clear_args()
+        for arg in ["-t", "0", "-n", "1"] { std.sys.Env.Test.push_arg(arg) }
+        assert main() == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Network  ") && !out.contains("Processes  ")
     }
 }

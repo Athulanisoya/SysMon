@@ -51,15 +51,15 @@ test "network sums multiple interfaces and leaves individual readings intact on 
 
 test "network redraw clears disappeared adapters and handles empty and failed tables" {
     provide { std.sys.Stdio.Capture } {
-        let live = write_frame("CPU", .Invalid, .Ok([]), .Ok([test_network_reading()]), true, 0)?
+        let live = write_frame("CPU", .Invalid, .Ok([]), .Ok([test_network_reading()]), .Disabled, Screen { live: true })?
         assert live == 6
         std.sys.Stdio.Capture.clear_stdout()
-        let empty = write_frame("CPU", .Invalid, .Ok([]), .Ok([]), true, live)?
+        let empty = write_frame("CPU", .Invalid, .Ok([]), .Ok([]), .Disabled, Screen { live: true, previous_rows: live })?
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert empty == 5 && output.contains("[6A") && output.ends_with("[1A")
         assert output.contains("Network  No active interfaces")
         std.sys.Stdio.Capture.clear_stdout()
-        let _ = write_frame("CPU  5.0%", memory_reading(8, 4, 16, 8), .Ok([test_volume()]), .Err(5), false, 0)?
+        let _ = write_frame("CPU  5.0%", memory_reading(8, 4, 16, 8), .Ok([test_volume()]), .Err(5), .Disabled, Screen { live: false })?
         let plain = std.sys.Stdio.Capture.stdout_text()?
         assert plain.lines().len() == 1 && plain.contains("Network  N/A    GetIfTable2 failed (Windows error 5)")
         assert plain.contains("CPU  5.0%") && plain.contains("RAM  50.0%") && plain.contains("Disk C: Data")
