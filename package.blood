@@ -10,7 +10,9 @@ Package {
             "GetActiveProcessorGroupCount", "GlobalMemoryStatusEx",
             "GetStdHandle", "GetConsoleMode",
             "GetLogicalDrives", "GetDriveTypeW", "GetDiskFreeSpaceExW", "GetVolumeInformationW",
-            "GetThreadErrorMode", "SetThreadErrorMode"
+            "GetThreadErrorMode", "SetThreadErrorMode",
+            "GetIfTable2", "FreeMibTable"
         ]
+        windows: Link { libs: ["iphlpapi"] }
     }
 }

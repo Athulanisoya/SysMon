@@ -1,8 +1,8 @@
 # SysMon for Windows
 
-**Phase 2C · Live CPU, memory and disk monitoring**
+**Phase 2D · Live CPU, memory, disk and network monitoring**
 
-SysMon samples CPU time, physical RAM and local disk capacity once per second by default. It also reports the virtual address space available to SysMon itself. The program uses Blood and Windows APIs directly, with no external packages, native shims, worker threads or data files.
+SysMon samples CPU time, physical RAM, local disk capacity and network traffic once per second by default. It also reports the virtual address space available to SysMon itself. The program uses Blood and Windows APIs directly, with no external packages, native shims, worker threads or data files.
 
 ## Run the monitor
 
@@ -12,7 +12,7 @@ From the project root in PowerShell, run the built executable. Press **Ctrl+C** 
 .\build\SysMon.exe
 ```
 
-On a Windows terminal with virtual terminal processing enabled, memory and disk figures appear immediately. CPU utilization needs two reads, so its first percentage appears after one interval. Each detected volume has a separate row. Use at least 80 columns for in-place refresh.
+On a Windows terminal with virtual terminal processing enabled, memory, disk and cumulative network counts appear immediately. CPU utilization and network speeds need two reads and appear after one interval. Use at least 80 columns and enough height for one row per volume and two rows per active network interface. For a smaller terminal, use the pipeline below.
 
 ```text
 SysMon  |  PID 30760  |  250 ms  |  CPU window 60  |  Ctrl+C to stop
@@ -20,9 +20,11 @@ CPU  [#-------------------]  3.0%    Avg  3.0%    Peak  3.0%
 RAM  [############--------]  61.2%   Used 14.34/23.43 GiB   Avail 9.10 GiB
 SysMon virtual  131067.918 GiB available / 131072.000 GiB total
 Disk C: System [####----]  49.5%  Used 234.83/474.53 GiB  Avail 239.70 GiB
+Network  Ethernet  Download 2.00 MiB/s  Upload 64.00 KiB/s
+         Received 384.00 MiB  Sent 16.00 MiB  Total 400.00 MiB
 ```
 
-This example uses a 250 ms interval and an illustrative volume label. CPU average and peak cover the last 60 intervals. RAM and disk figures show used / total and available space. Each value is rounded independently, so displayed parts can differ from the displayed total by 0.01 GiB.
+This example uses a 250 ms interval and illustrative drive and network readings. CPU average and peak cover the last 60 intervals. RAM and disk figures show used / total and available space. Each value is rounded independently, so displayed parts can differ from the displayed total by 0.01 GiB.
 
 | Option | Meaning |
 | --- | --- |
@@ -35,7 +37,7 @@ This example uses a 250 ms interval and an illustrative volume label. CPU averag
 .\build\SysMon.exe -i 1000 -n 5 | ForEach-Object { $_ }
 ```
 
-Pipes, files and consoles without virtual terminal support receive one combined line per interval without cursor controls. Exit code 0 means completion or a closed output pipe, 1 means an output failure, and 2 means a usage error. If a collector fails, its fields show `N/A` with a reason. The other collector keeps reporting, and SysMon retries on the next interval.
+Pipes, files and consoles without virtual terminal support receive one combined line per interval without cursor controls. Exit code 0 means completion or a closed output pipe, 1 means an output failure, and 2 means a usage error. If a collector fails, its fields show `N/A` with a reason. The other collectors keep reporting, and SysMon retries on the next interval.
 
 Ctrl+C uses the Windows console's interrupt handling. An isolated console test confirmed exit with status `0xC000013A`. A host that passes a literal control character as input may leave the monitor running. Use `--count` for automated runs.
 
@@ -47,13 +49,15 @@ Use PowerShell 7 beside [package.blood](package.blood). If a terminal predates t
 $env:Path = "$env:LOCALAPPDATA\Programs\Blood-0.0.26\bin;$env:ProgramFiles\LLVM\bin;$env:Path"
 ```
 
-The following commands stop on the first failed build step. Expect 40 tests per suite, 1,024 generated cases each for CPU, RAM and disk percentages, a successful check, zero lint findings and three combined readings.
+The following commands stop on the first failed build step. Expect 53 tests per suite, 1,024 generated cases each for CPU, RAM, disk and network properties, a successful check and three combined readings. Lint exits successfully with one advisory about the size of the native network row. The network section explains why.
 
 ```powershell
 New-Item -ItemType Directory -Force -Path .\build | Out-Null
-blood test --engine native &&
+blood test &&
+    blood test --engine native &&
     blood test --engine native --release &&
     blood test --engine vm --seeds 1024 -k 'percentage is bounded' &&
+    blood test --engine vm --seeds 1024 -k 'network rates are nonnegative' &&
     blood check &&
     blood lint &&
     blood build sysmon.main --target x86_64-pc-windows-msvc -o .\build\SysMon.exe &&
@@ -61,6 +65,32 @@ blood test --engine native &&
 ```
 
 For a quick iteration, run `blood test` and `blood run -- --interval-ms 250 --count 6`. Use `blood test --list` to see the individual tests.
+
+## How network monitoring works
+
+[GetIfTable2](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-getiftable2) returns a [table](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/ns-netioapi-mib_if_table2) of physical and logical interfaces. SysMon shows adapters that Windows reports as up, including hidden and virtual adapters. It excludes software loopback, packet filters and endpoint devices. On the test system, displaying packet filters would have repeated the same Ethernet traffic several times.
+
+For each [interface row](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/ns-netioapi-mib_if_row2), SysMon reads the UTF-16 alias, the local interface identifier (`InterfaceLuid`) and the 64-bit `InOctets` and `OutOctets` counters. If the alias is empty or malformed, the interface index supplies a fallback name. Terminal control characters are escaped. The live display shortens long names at character boundaries.
+
+- **Received, sent and total** are the interface's cumulative Windows byte counters and their sum. They can include traffic from before SysMon started. In a pipe or file these fields use exact bytes. The live display uses binary units such as KiB (1,024 bytes) and MiB (1,048,576 bytes).
+- **Download and upload** are average bytes per second over the last measured interval. Matching by LUID keeps rates associated with the same adapter when Windows changes row order or an alias changes.
+- **Sum across interfaces** appears when multiple adapters are active. A packet can pass through a virtual adapter and a physical one. This sum counts both observations, so it cannot measure unique Internet usage. A sum that exceeds `u64` displays `N/A` and leaves the underlying counts visible.
+
+```text
+seconds  = (current_time_ns - previous_time_ns) / 1,000,000,000
+download = (current_received - previous_received) / seconds
+upload   = (current_sent - previous_sent) / seconds
+```
+
+For example, 524,288 new bytes over 250 ms give 2.00 MiB/s. Subtracting the 64-bit counters before converting to `f64` preserves small differences even above 2⁵³. If a refresh runs late, the denominator grows with the actual elapsed time.
+
+A new or returning adapter starts with totals and `N/A` rates. The same applies if time fails to advance or either counter decreases. The next good pair restores rates. Unchanged counters over a positive interval produce `0.00 B/s`. A failed table read reports its Windows status and clears the previous counters. An empty table reports no active interfaces. CPU, memory and disk continue in both cases.
+
+### Blood concepts in the network collector
+
+- **Native interoperability and typed effects.** The manifest links `iphlpapi` and permits two additional symbols. `read_network` declares `needs { WindowsNetwork, std.Unsafe }` because Windows supplies a pointer to a variable-length allocation. On x64 the table begins with a four-byte count and four bytes of padding. The collector reads only that many typed rows. The SDK and Blood layout tests agree on an eight-byte alignment and a 1,352-byte stride. `Ptr.read_at` requires a `Copy` type, so the record retains `@derive(Copy)` despite the size advisory. This keeps the SDK fields together and avoids hand-coded offsets for individual counters.
+- **Ownership and cleanup.** Once the table is acquired, `defer` schedules [FreeMibTable](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-freemibtable) on scope exit. Only owned names and numeric values leave the collector. `record_network` consumes the adapter vector with `move` and borrows the previous map through `get_view`. Replacing the map each sample discards missing adapters and bounds memory to the current set.
+- **Errors and timing.** `Result` carries the table or an error code. `Option<TransferRates>` separates a missing interval from an actual zero rate. The arithmetic runs without Windows, clock or output effects. The sampler gives the network table its own clock reading before collecting disks. A single loop keeps this phase free of worker threads.
 
 ## How disk monitoring works
 
@@ -75,7 +105,7 @@ used    = caller capacity − caller available
 usage % = 100 × (used / caller capacity)
 ```
 
-SysMon checks for zero capacity or inconsistent byte counts before doing arithmetic. A failed drive shows its Windows error code. Subsequent drives, CPU and RAM continue reporting. During disk queries, [SetThreadErrorMode](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setthreaderrormode) suppresses critical-error dialogs for empty media slots on the sampling thread. SysMon saves and restores the thread's existing mode.
+SysMon checks for zero capacity or inconsistent byte counts before doing arithmetic. A failed drive shows its Windows error code. Subsequent drives, CPU, RAM and network adapters continue reporting. During disk queries, [SetThreadErrorMode](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setthreaderrormode) suppresses critical-error dialogs for empty media slots on the sampling thread. SysMon saves and restores the thread's existing mode.
 
 ## How memory monitoring works
 
@@ -104,7 +134,7 @@ For example, a kernel delta of 80 ticks, a user delta of 20 and an idle delta of
 
 - **Scope.** On machines with up to 64 logical processors, Windows sums their times. Above 64, the API covers the calling thread's primary processor group. SysMon checks [the active group count](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getactiveprocessorgroupcount) at startup and warns on stderr if multiple groups are active.
 - **Missing readings.** When the API returns zero, the collector immediately obtains [the Windows error code](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-getlasterror). The next successful read establishes a fresh baseline. The sampler rejects backwards counters, inconsistent idle time, a zero total or an overflowing sum. Invalid intervals consume a history slot and are excluded from the mean and peak.
-- **Timing.** The loop timestamps CPU, RAM and each drive separately with Blood's monotonic clock. CPU describes the preceding interval, while memory and disk readings describe their respective calls. The loop sleeps for the requested interval minus the time spent since the CPU read. If output takes longer than the requested interval, the loop takes one fresh reading and resumes from that time. The in-memory history is a count-based window. The average is the arithmetic mean of valid percentages, with equal weight per sample.
+- **Timing.** The loop timestamps CPU, RAM, the network table and each drive separately with Blood's monotonic clock. CPU utilization and network rates cover their own preceding intervals. Memory and disk readings describe their respective calls. The loop sleeps for the requested interval minus the time spent since the CPU read. If output takes longer than the requested interval, the loop takes one fresh reading and resumes from that time. The in-memory history is a count-based window. The average is the arithmetic mean of valid percentages, with equal weight per sample.
 
 ## Source and Blood concepts
 
@@ -120,24 +150,38 @@ All files share `namespace sysmon`. Sibling `*_tests.blood` files are omitted fr
 | [src/platform/windows/disk_windows.blood](src/platform/windows/disk_windows.blood) | Discover local drive letters and query space and labels using UTF-16 paths. | [Drive types, errors and a live read](src/platform/windows/disk_windows_tests.blood) |
 | [src/core/disk.blood](src/core/disk.blood) | Validate caller and volume counts and calculate capacity usage. | [Quotas, edge cases and generated properties](src/core/disk_tests.blood) |
 | [src/ui/disk.blood](src/ui/disk.blood) | Format volume names, utilization, space and per-drive errors. | [Unicode labels, mixed results and changing drive counts](src/ui/disk_tests.blood) |
-| [src/core/sampler.blood](src/core/sampler.blood) | Timestamp CPU, RAM and each volume, advance the CPU baseline and summarize its bounded history. | [Gaps, eviction and scheduling](src/core/sampler_tests.blood) |
+| [src/platform/windows/network_windows.blood](src/platform/windows/network_windows.blood) | Read and release the Windows interface table. | [Native layout, filtering, aliases and a live read](src/platform/windows/network_windows_tests.blood) |
+| [src/core/network.blood](src/core/network.blood) | Match counters, calculate rates and sum interface traffic. | [Elapsed time, resets, reconnects and generated properties](src/core/network_tests.blood) |
+| [src/ui/network.blood](src/ui/network.blood) | Format names, speeds, totals and errors. | [Units, overflow and changing interface counts](src/ui/network_tests.blood) |
+| [src/core/sampler.blood](src/core/sampler.blood) | Timestamp the four collectors, advance CPU and network baselines and summarize bounded CPU history. | [Gaps, eviction and scheduling](src/core/sampler_tests.blood) |
 | [src/ui/console.blood](src/ui/console.blood) and [Windows console detection](src/platform/windows/console_windows.blood) | Render the meters, physical counts and process address space, or fall back to plain lines. | [Formatting and missing data](src/ui/console_tests.blood) |
 
 **Ownership and borrowing.** The Windows memory collector owns a fresh buffer. `WindowsMemory.status(mut buffer)` borrows it exclusively for the duration of the call. The returned snapshot contains numbers, so it retains no reference to that buffer. The combined `SystemSample` moves as a single value. The sampler owns its CPU history, which `cpu_stats` borrows for reading.
 
-**Typed effects and failure handling.** `needs` makes each function's dependencies visible. `main` supplies `WindowsCpu`, `WindowsMemory`, `WindowsDisk` and `WindowsConsole` through `provide`. The math functions require no OS access. `MemoryReading` distinguishes a valid snapshot, a failed call with a Windows error code and invalid counts. CPU uses `Result` for OS errors and `Option` for invalid intervals. Output errors propagate with `fails { std.sys.IoError }` and `?`.
+**Typed effects and failure handling.** `needs` makes each function's dependencies visible. `main` supplies `WindowsCpu`, `WindowsMemory`, `WindowsDisk`, `WindowsNetwork`, `WindowsConsole` and `std.Unsafe` through `provide`. The math functions require no OS access. `MemoryReading` distinguishes a valid snapshot, a failed call with a Windows error code and invalid counts. CPU uses `Result` for OS errors and `Option` for invalid intervals. Output errors propagate with `fails { std.sys.IoError }` and `?`.
 
 **Disk ownership and effects.** The collector borrows a NUL-terminated UTF-16 root, such as `C:\`, for each Win32 call. The `@ptr` annotation passes the slice as a pointer without an extra length argument. Windows fills three distinct `mut u64` outputs. The owning `Vec<DiskVolume>` moves into the combined sample. The renderer borrows that list. A discovery error is represented by `Result`, while `DiskReading` separates valid capacity, an individual API failure and inconsistent measurements. Labels use `Option<str>` independently of capacity.
 
-**Native interoperability.** The [manifest](package.blood) lists 13 Win32 symbols. Blood's [FFI](https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/ffi.md) passes a mutable `@repr(C)` structure as a pointer. `MemoryStatusEx` contains two `u32` and seven `u64` fields in SDK order. Even the unused commit and reserved fields are needed for correct offsets and buffer size. `std.mem.size_of<MemoryStatusEx>()` supplies `dwLength`. Tests verify a size of 64 bytes and alignment of 8 on x64.
+**Native interoperability.** The [manifest](package.blood) lists 15 Win32 symbols. Blood's [FFI](https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/ffi.md) passes a mutable `@repr(C)` structure as a pointer. `MemoryStatusEx` contains two `u32` and seven `u64` fields in SDK order. Even the unused commit and reserved fields are needed for correct offsets and buffer size. `std.mem.size_of<MemoryStatusEx>()` supplies `dwLength`. Tests verify a size of 64 bytes and alignment of 8 on x64.
 
 **Console output.** [GetStdHandle](https://learn.microsoft.com/en-us/windows/console/getstdhandle) and [GetConsoleMode](https://learn.microsoft.com/en-us/windows/console/getconsolemode) check for existing cursor-control support without altering terminal settings. [The interoperability test](src/platform/windows/interop_tests.blood) compares `GetCurrentProcessId` with Blood's PID wrapper.
 
-**Testing.** `std.Tape` generates counter components and byte counts. Properties check CPU bounds and reconstructed busy time, RAM and disk bounds, quota handling and exact conservation of bytes. `Clock.Test` simulates refresh intervals and separate acquisition times. `Stdio.Capture` checks the terminal and plain-text formats, including partial failures. Run `blood guide testing`, `blood guide effects` and `blood guide ffi` for the pinned compiler's rules.
+**Testing.** `std.Tape` generates counter components and byte counts. Properties check CPU bounds and reconstructed busy time, RAM and disk bounds, quota handling and exact conservation of bytes. The network property verifies nonnegative rates and checks that doubling the elapsed time halves both rates for the same counter deltas. `Clock.Test` simulates refresh intervals and separate acquisition times. `Stdio.Capture` checks the terminal and plain-text formats, including partial failures. Run `blood guide testing`, `blood guide effects` and `blood guide ffi` for the pinned compiler's rules.
 
 ## Live validation
 
-The x64 build completed 100 combined readings in 10.1 seconds at a requested 100 ms interval. On the test machine's single fixed drive, the label and displayed total agreed with `Win32_LogicalDisk`. Available space differed from `DriveInfo.AvailableFreeSpace` by 1.17 MiB on average and 1.25 MiB at most. The displayed values are rounded to 0.01 GiB and measurements occur at slightly different times. Multiple drives, drive removal and quotas were exercised with test data.
+The Phase 2D Windows x64 build completed 100 combined readings in 11.0 seconds including startup at a requested 100 ms interval. The six adapters matched the active list from `Get-NetAdapter -IncludeHidden`. All 600 interface totals and 100 combined totals matched the exact byte counts. For the two visible adapters, all 200 pairs of counters fell between the `Get-NetAdapterStatistics` readings taken immediately before and after the run. For 124 nonzero rate observations, dividing transferred bytes by displayed rates gave a mean interval of 100.47 ms. Rounding affects this estimate. Adapter resets and reconnects were exercised with deterministic test inputs.
+
+To compare local counters, take a Windows reading on each side of a short run. Compare the same adapter by name. Hidden interfaces may be missing from the statistics command.
+
+```powershell
+Get-NetAdapter -IncludeHidden | Where-Object Status -eq 'Up' | Select-Object Name, ifIndex
+Get-NetAdapterStatistics | Select-Object Name, ReceivedBytes, SentBytes
+.\build\SysMon.exe -i 250 -n 4 | ForEach-Object { $_ }
+Get-NetAdapterStatistics | Select-Object Name, ReceivedBytes, SentBytes
+```
+
+The earlier Phase 2C build completed 100 combined readings in 10.1 seconds at a requested 100 ms interval. On the test machine's single fixed drive, the label and displayed total agreed with `Win32_LogicalDisk`. Available space differed from `DriveInfo.AvailableFreeSpace` by 1.17 MiB on average and 1.25 MiB at most. The displayed values are rounded to 0.01 GiB and measurements occur at slightly different times. Multiple drives, drive removal and quotas were exercised with test data.
 
 Compare the system drive against Windows in PowerShell.
 
@@ -190,10 +234,10 @@ Inspect the native file with LLVM.
 
 ```powershell
 llvm-readobj --file-headers --coff-imports .\build\SysMon.exe |
-    Select-String 'Machine:|Subsystem:|KERNEL32.dll|GetSystemTimes|GlobalMemoryStatusEx|GetLastError|GetActiveProcessorGroupCount|GetConsoleMode|GetStdHandle|GetLogicalDrives|GetDiskFreeSpaceExW|GetDriveTypeW|GetVolumeInformationW|ThreadErrorMode'
+    Select-String 'Machine:|Subsystem:|KERNEL32.dll|GetSystemTimes|GlobalMemoryStatusEx|GetLastError|GetActiveProcessorGroupCount|GetConsoleMode|GetStdHandle|GetLogicalDrives|GetDiskFreeSpaceExW|GetDriveTypeW|GetVolumeInformationW|ThreadErrorMode|IPHLPAPI.dll|GetIfTable2|FreeMibTable'
 ```
 
-The verified executable reports AMD64 and the Windows console subsystem. This build covers aggregate CPU, memory and disk capacity. Per-core sampling, network monitoring, persistent storage and the GUI remain outside this phase.
+The verified executable reports AMD64 and the Windows console subsystem. This build covers aggregate CPU, memory, disk capacity and network traffic. Per-core sampling, process and GPU monitoring, persistent storage and the GUI remain outside this phase.
 
 ## Requirements
 
@@ -207,7 +251,7 @@ Blood is pre-alpha. Its [Windows guide](https://github.com/anomalyco/blood/blob/
 | [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio-2022) | Desktop development with C++, x64 MSVC tools, Windows 10 or 11 SDK | Build Tools 2022, MSVC 14.44.35207, SDK 10.0.26100.0 |
 | Shell | PowerShell 7 for these commands | 7.7.0 |
 
-The SDK supplies the Windows and UCRT import libraries. Blood uses LLVM and the MSVC toolchain to produce a native console executable. The built file imports `KERNEL32.dll`, Windows runtime libraries and `VCRUNTIME140.dll`. If a destination machine lacks the latter, install Microsoft's [x64 Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). The executable was tested on this Windows 11 machine. Windows 10 and older CPUs remain untested.
+The SDK supplies the Windows and UCRT import libraries. Blood uses LLVM and the MSVC toolchain to produce a native console executable. The built file imports `KERNEL32.dll`, `IPHLPAPI.dll`, Windows runtime libraries and `VCRUNTIME140.dll`. If a destination machine lacks the latter, install Microsoft's [x64 Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). The executable was tested on this Windows 11 machine. Windows 10 and older CPUs remain untested.
 
 ### Install on a fresh machine
 

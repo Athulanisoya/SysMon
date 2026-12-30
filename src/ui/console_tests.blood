@@ -24,23 +24,24 @@ test "memory shows used total and available GiB and identifies process virtual s
 
 test "terminal refresh replaces all rows even when a measurement fails" {
     provide { std.sys.Stdio.Capture } {
-        let rows = write_frame("CPU  Measuring", .Invalid, .Ok([]), true, 0)?
-        let _ = write_frame("CPU  10.0%", .ReadFailed(5), .Err(21), true, rows)?
+        let rows = write_frame("CPU  Measuring", .Invalid, .Ok([]), .Ok([]), true, 0)?
+        let _ = write_frame("CPU  10.0%", .ReadFailed(5), .Err(21), .Err(87), true, rows)?
         let output = std.sys.Stdio.Capture.stdout_text()?
-        assert output.contains("[4A")
+        assert output.contains("[5A")
         assert output.contains("CPU  10.0%")
         assert output.contains("RAM  N/A    GlobalMemoryStatusEx failed (Windows error 5)")
         assert output.contains("SysMon virtual  N/A\n")
         assert output.contains("Drive discovery failed (Windows error 21)")
-        assert output.lines().len() == 8
+        assert output.contains("GetIfTable2 failed (Windows error 87)")
+        assert output.lines().len() == 10
     }
 }
 
 test "plain output keeps the successful metric when the other fails" {
     provide { std.sys.Stdio.Capture } {
         let memory = memory_reading(8, 4, 16, 12)
-        let _ = write_frame(cpu_line(.ReadFailed(5), .None, false), memory, .Err(5), false, 0)?
-        let _ = write_frame(cpu_line(.Percent(75.0), .None, false), .Invalid, .Ok([]), false, 0)?
+        let _ = write_frame(cpu_line(.ReadFailed(5), .None, false), memory, .Err(5), .Ok([]), false, 0)?
+        let _ = write_frame(cpu_line(.Percent(75.0), .None, false), .Invalid, .Ok([]), .Ok([]), false, 0)?
         let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
         assert lines.len() == 2
         assert lines[0].contains("CPU  N/A") && lines[0].contains("RAM  50.0%")

@@ -1,0 +1,77 @@
+namespace sysmon
+
+@derive(Copy)
+priv struct Traffic {
+    received: u64
+    sent: u64
+}
+
+priv struct Adapter {
+    luid: u64
+    name: str
+    traffic: Traffic
+}
+
+@derive(Copy)
+priv struct TransferRates {
+    download: f64
+    upload: f64
+}
+
+priv struct NetworkReading {
+    name: str
+    traffic: Traffic
+    rates: Option<TransferRates>
+}
+
+priv struct NetworkBaseline {
+    at_ns: u64 = 0
+    counters: Map<u64, Traffic>
+}
+
+// Count bytes at each interface. Virtual links can observe the same traffic.
+priv fn interface_sum(readings: [NetworkReading]) -> u64 fails { std.Overflow } {
+    let total: u64 = 0
+    for reading in readings {
+        total = total.checked_add(reading.traffic.received)?
+        total = total.checked_add(reading.traffic.sent)?
+    }
+    total
+}
+
+priv fn transfer_rates(before: Traffic, after: Traffic, elapsed_ns: u64) -> Option<TransferRates> {
+    if elapsed_ns == 0 || after.received < before.received || after.sent < before.sent {
+        return .None
+    }
+    // Subtract before converting to f64 so even a one-byte delta above 2^53 survives.
+    let seconds = elapsed_ns.to_f64() / 1_000_000_000.0
+    .Some(TransferRates {
+        download: (after.received - before.received).to_f64() / seconds,
+        upload: (after.sent - before.sent).to_f64() / seconds,
+    })
+}
+
+priv fn record_network(mut previous: NetworkBaseline, move table: Result<Vec<Adapter>, u32>,
+    at_ns: u64) -> Result<Vec<NetworkReading>, u32> {
+    let elapsed = if at_ns > previous.at_ns { at_ns - previous.at_ns } else { 0 }
+    let next: Map<u64, Traffic> = Map.new()
+    let readings: Vec<NetworkReading> = []
+    match move table {
+        .Err(code) => {
+            previous.counters.clear()
+            return .Err(code)
+        },
+        .Ok(adapters) => {
+            for adapter in move adapters {
+                let rates: Option<TransferRates> = if previous.counters.get_view(adapter.luid) is .Some(before) {
+                    transfer_rates(before, adapter.traffic, elapsed)
+                } else { .None }
+                next.insert(adapter.luid, adapter.traffic)
+                readings.push(NetworkReading { name: adapter.name, traffic: adapter.traffic, rates })
+            }
+        },
+    }
+    // Retain only this snapshot. An interface absent for even one sample starts over.
+    previous = NetworkBaseline { at_ns, counters: next }
+    .Ok(move readings)
+}

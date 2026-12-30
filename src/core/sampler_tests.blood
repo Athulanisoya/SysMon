@@ -1,13 +1,16 @@
 namespace sysmon
 
-test "system sample keeps distinct acquisition times for CPU memory and disks" {
-    provide { WindowsCpu, WindowsMemory, WindowsDisk, std.sys.Clock.Test } {
+test "system sample keeps distinct acquisition times for CPU memory network and disks" {
+    provide { WindowsCpu, WindowsMemory, WindowsNetwork, WindowsDisk, std.Unsafe, std.sys.Clock.Test } {
         std.sys.Clock.Test.set_step(std.time.millis(2))
         let sampler = cpu_sampler(read_cpu())
-        let sample = sample_system(mut sampler)
+        let baseline = NetworkBaseline { counters: Map.new() }
+        let sample = sample_system(mut sampler, mut baseline)
         assert sample.memory_at_ns == sample.cpu_at_ns + 2_000_000
+        assert sample.network_at_ns == sample.memory_at_ns + 2_000_000
+        assert baseline.at_ns == sample.network_at_ns
         if sample.disks is .Ok(volumes) {
-            let previous = sample.memory_at_ns
+            let previous = sample.network_at_ns
             for volume in volumes {
                 assert volume.at_ns == previous + 2_000_000
                 previous = volume.at_ns

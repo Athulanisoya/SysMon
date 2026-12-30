@@ -7,18 +7,23 @@ priv struct SystemSample {
     cpu_at_ns: u64
     memory: MemoryReading
     memory_at_ns: u64
+    network: Result<Vec<NetworkReading>, u32>
+    network_at_ns: u64
     disks: Result<Vec<DiskVolume>, u32>
 }
 
-// CPU covers an interval. RAM and each drive have their own acquisition time.
-priv fn sample_system(mut sampler: CpuSampler) -> SystemSample
-    needs { WindowsCpu, WindowsMemory, WindowsDisk, std.sys.Clock } {
+// Read the clock after each acquisition. CPU and network have separate intervals.
+priv fn sample_system(mut sampler: CpuSampler, mut baseline: NetworkBaseline) -> SystemSample
+    needs { WindowsCpu, WindowsMemory, WindowsNetwork, WindowsDisk, std.Unsafe, std.sys.Clock } {
     let counters = read_cpu()
     let cpu_at_ns = std.sys.Clock.now()
     let memory = read_memory()
     let memory_at_ns = std.sys.Clock.now()
+    let table = read_network()
+    let network_at_ns = std.sys.Clock.now()
+    let network = record_network(mut baseline, move table, network_at_ns)
     let cpu = record_cpu(mut sampler, counters, cpu_at_ns)
-    SystemSample { cpu, cpu_at_ns, memory, memory_at_ns, disks: read_disks() }
+    SystemSample { cpu, cpu_at_ns, memory, memory_at_ns, network, network_at_ns, disks: read_disks() }
 }
 
 @derive(Copy)

@@ -1,0 +1,77 @@
+namespace sysmon
+
+// netioapi.h, MIB_IF_ROW2 on Windows x64. Keep unused fields in order
+// so the ABI supplies the alignment and the stride of the table's rows.
+@repr(C)
+@derive(Copy)
+priv struct MibIfRow2 {
+    luid: u64
+    index: u32
+    guid: [u32; 4]
+    alias: [u16; 257]
+    description: [u16; 257]
+    address_length: u32
+    address: [u8; 32]
+    permanent_address: [u8; 32]
+    mtu: u32
+    kind: u32
+    tunnel_type: u32
+    media_type: u32
+    physical_medium: u32
+    access_type: u32
+    direction: u32
+    flags: u8
+    oper_status: u32
+    admin_status: u32
+    media_state: u32
+    network_guid: [u32; 4]
+    connection_type: u32
+    transmit_speed: u64
+    receive_speed: u64
+    in_octets: u64
+    other_in_stats: [u64; 8]
+    out_octets: u64
+    other_out_stats: [u64; 8]
+}
+
+priv extern service WindowsNetwork {
+    fn table(mut address: u64) -> u32 = "GetIfTable2"
+    fn free_table(address: u64) = "FreeMibTable"
+}
+
+priv fn active_interface(status: u32, kind: u32, flags: u8) -> bool {
+    // IfOperStatusUp, excluding software loopback, filter layers (bit 1)
+    // and endpoint devices (bit 7). Filters can repeat the adapter's bytes.
+    status == 1 && kind != 24 && (flags & 0x82) == 0
+}
+
+priv fn interface_name(alias: [u16], index: u32) -> str {
+    let name = std.sys.utf16_slice_to_utf8(alias) ?? ""
+    if name.is_empty() { return "Interface $index" }
+    name
+}
+
+priv fn read_network() -> Result<Vec<Adapter>, u32> needs { WindowsNetwork, std.Unsafe } {
+    // GetIfTable2 writes a pointer-sized value and returns the status directly.
+    let address: u64 = 0
+    let status = WindowsNetwork.table(mut address)
+    if status != 0 { return .Err(status) }
+    if address == 0 { return .Err(13) } // ERROR_INVALID_DATA
+    defer WindowsNetwork.free_table(address)
+
+    // MIB_IF_TABLE2 starts with a ULONG and four alignment bytes on x64.
+    // Windows owns the allocation. Only read NumEntries rows, copying out
+    // the counters and decoded names before the deferred release.
+    let count = std.ffi.Ptr.from_raw<u32>(address).read()
+    let rows = std.ffi.Ptr.from_raw<MibIfRow2>(address + std.mem.align_of<MibIfRow2>())
+    let adapters: Vec<Adapter> = []
+    for i in 0..count.to_u64() {
+        let row = rows.read_at(i)
+        if active_interface(row.oper_status, row.kind, row.flags) {
+            let name = interface_name(row.alias, row.index)
+            let traffic = Traffic { received: row.in_octets, sent: row.out_octets }
+            adapters.push(Adapter { luid: row.luid, name, traffic })
+        }
+    }
+    .Ok(move adapters)
+}

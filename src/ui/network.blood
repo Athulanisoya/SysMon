@@ -1,0 +1,54 @@
+namespace sysmon
+
+priv fn network_size(bytes: f64) -> str {
+    let value = bytes
+    for unit in ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB", "ZiB"] {
+        if value < 1024.0 { return "${std.text.fmt_f64_fixed(value, 2)} $unit" }
+        value /= 1024.0
+    }
+    "${std.text.fmt_f64_fixed(value, 2)} YiB"
+}
+
+priv fn traffic_size(bytes: u64, live: bool) -> str {
+    if live { return network_size(bytes.to_f64()) }
+    "$bytes B"
+}
+
+priv fn network_lines(reading: NetworkReading, live: bool) -> (str, str) {
+    let speeds = match reading.rates {
+        .Some(r) => "Download ${network_size(r.download)}/s  Upload ${network_size(r.upload)}/s",
+        .None => "Download N/A  Upload N/A",
+    }
+    let label = std.text.escape_term_hazards(reading.name)
+    let prefix = "Network  "
+    let fixed = prefix.len() + 2 + speeds.len()
+    let name = if live && fixed < 79 { fit_label(label, 79 - fixed) } else { move label }
+    let rx = reading.traffic.received
+    let tx = reading.traffic.sent
+    let received = traffic_size(rx, live)
+    let sent = traffic_size(tx, live)
+    let total = if tx <= std.u64.MAX - rx { traffic_size(rx + tx, live) } else { "N/A" }
+    let indent = if live { "         " } else { "" }
+    ("$prefix$name  $speeds", "${indent}Received $received  Sent $sent  Total $total")
+}
+
+priv fn append_network(mut lines: Vec<str>, network: Result<Vec<NetworkReading>, u32>, live: bool) {
+    match network {
+        .Ok(readings) => {
+            if readings.is_empty() { lines.push("Network  No active interfaces") }
+            for reading in readings {
+                let (rates, totals) = network_lines(reading, live)
+                lines.push(move rates)
+                lines.push(move totals)
+            }
+            if readings.len() > 1 {
+                let sum = match try interface_sum(readings) {
+                    .Ok(bytes) => traffic_size(bytes, live),
+                    .Err(_) => "N/A",
+                }
+                lines.push("Network  Sum across ${readings.len()} interfaces  $sum")
+            }
+        },
+        .Err(code) => lines.push("Network  N/A    GetIfTable2 failed (Windows error $code)"),
+    }
+}

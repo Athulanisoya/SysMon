@@ -1,0 +1,60 @@
+namespace sysmon
+
+test "network rates use actual elapsed nanoseconds and preserve tiny deltas" {
+    let first = Traffic { received: std.u64.MAX - 1, sent: 500 }
+    let second = Traffic { received: std.u64.MAX, sent: 1524 }
+    assert transfer_rates(first, second, 250_000_000) is .Some(r) && r.download == 4.0 && r.upload == 4096.0
+    assert transfer_rates(first, second, 2_000_000_000) is .Some(s) && s.download == 0.5 && s.upload == 512.0
+    assert transfer_rates(first, first, 1) is .Some(z) && z.download == 0.0 && z.upload == 0.0
+}
+
+test "network rejects zero duration and either counter moving backwards" {
+    let t = Traffic { received: 5, sent: 10 }
+    assert transfer_rates(t, t, 0).is_none()
+    assert transfer_rates(t, Traffic { received: 4, sent: 15 }, 1).is_none()
+    assert transfer_rates(t, Traffic { received: 8, sent: 9 }, 1).is_none()
+}
+
+priv fn test_adapter(id: u64, bytes: u64) -> Adapter {
+    Adapter { luid: id, name: "LAN $id", traffic: Traffic { received: bytes, sent: 0 } }
+}
+
+test "network pairs by LUID across reordered rows and discards absent interfaces" {
+    let base = NetworkBaseline { counters: Map.new() }
+    let first = record_network(mut base, .Ok([test_adapter(1, 10), test_adapter(2, 40)]), 1)
+    assert first is .Ok(a) && a[0].rates.is_none() && a[1].traffic.received == 40
+    let second = record_network(mut base, .Ok([test_adapter(2, 60), test_adapter(1, 20)]), 1_000_000_001)
+    assert second is .Ok(b) && b[0].rates is .Some(r) && r.download == 20.0
+    assert second is .Ok(c) && c[1].rates is .Some(s) && s.download == 10.0
+    let _ = record_network(mut base, .Ok([]), 2_000_000_001)
+    assert base.counters.is_empty()
+    let back = record_network(mut base, .Ok([test_adapter(1, 90)]), 3_000_000_001)
+    assert back is .Ok(d) && d[0].rates.is_none()
+}
+
+test "network rebases after failures resets and nonmonotonic time" {
+    let base = NetworkBaseline { counters: Map.new() }
+    let _ = record_network(mut base, .Ok([test_adapter(1, 5)]), 10)
+    let failed = record_network(mut base, .Err(5), 20)
+    assert failed is .Err(code) && code == 5
+    let back = record_network(mut base, .Ok([test_adapter(1, 50)]), 30)
+    assert back is .Ok(a) && a[0].rates.is_none()
+    let invalid = record_network(mut base, .Ok([test_adapter(1, 60)]), 25)
+    assert invalid is .Ok(b) && b[0].rates.is_none()
+    let reset = record_network(mut base, .Ok([test_adapter(1, 1)]), 40)
+    assert reset is .Ok(c) && c[0].rates.is_none() && c[0].traffic.received == 1
+    let recovered = record_network(mut base, .Ok([test_adapter(1, 4)]), 500_000_040)
+    assert recovered is .Ok(d) && d[0].rates is .Some(r) && r.download == 6.0
+}
+
+test "network rates are nonnegative and halve when elapsed time doubles" (seed: u64, mut t: std.Tape) {
+    let rx = t.uint_span(0, std.u64.MAX)
+    let tx = t.uint_span(0, std.u64.MAX)
+    let before = Traffic { received: rx, sent: tx }
+    let after = Traffic { received: t.uint_span(rx, std.u64.MAX), sent: t.uint_span(tx, std.u64.MAX) }
+    let elapsed = t.uint_span(1, 60_000_000_000)
+    let short = transfer_rates(before, after, elapsed)
+    let long = transfer_rates(before, after, elapsed * 2)
+    assert short is .Some(s) && s.download >= 0.0 && s.upload >= 0.0
+    assert short is .Some(a) && long is .Some(b) && a.download == 2.0 * b.download && a.upload == 2.0 * b.upload
+}

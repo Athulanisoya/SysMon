@@ -1,0 +1,28 @@
+namespace sysmon
+
+test "MIB_IF_ROW2 matches the Windows x64 SDK stride and alignment" {
+    assert std.mem.size_of<MibIfRow2>() == 1352
+    assert std.mem.align_of<MibIfRow2>() == 8
+}
+
+test "network filters loopback and down interfaces and decodes bounded UTF-16 names" {
+    assert active_interface(1, 6, 0) && active_interface(1, 71, 5)
+    assert !active_interface(1, 24, 0) && !active_interface(2, 6, 1)
+    assert !active_interface(1, 6, 2) && !active_interface(1, 6, 128)
+    assert interface_name([65, 0, 66], 4) == "A"
+    assert interface_name([0], 4) == "Interface 4"
+    assert interface_name([55296, 0], 9) == "Interface 9"
+}
+
+test "GetIfTable2 returns owned adapter names after the native table is freed" {
+    provide { std.Unsafe, WindowsNetwork } {
+        let reading = read_network()
+        assert reading is .Ok(_)
+        if reading is .Ok(adapters) {
+            for adapter in adapters {
+                assert adapter.luid != 0
+                assert !adapter.name.is_empty()
+            }
+        }
+    }
+}

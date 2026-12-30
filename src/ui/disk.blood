@@ -1,21 +1,5 @@
 namespace sysmon
 
-// Reserve the final cell for a truncation mark. Keep Unicode clusters together.
-priv fn fit_label(label: str, cells: u64) -> str {
-    if cells == 0 { return "" }
-    if std.text.str_width(label) <= cells { return label.clone() }
-    let at: u64 = 0
-    let width: u64 = 0
-    while at < label.len() {
-        let cluster = std.text.cluster_in(label, at, label.len())
-        if width + cluster.width >= cells { break }
-        at = cluster.end
-        width += cluster.width
-    }
-    let prefix = label[..at]
-    "$prefix…"
-}
-
 priv fn disk_line(volume: DiskVolume, live: bool) -> str {
     let label = match volume.label {
         .Some(name) if name.is_empty() => "(unlabeled)",

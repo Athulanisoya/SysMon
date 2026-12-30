@@ -1,0 +1,67 @@
+namespace sysmon
+
+priv fn test_network_reading() -> NetworkReading {
+    NetworkReading {
+        name: "Office LAN",
+        traffic: Traffic { received: 1_048_576, sent: 524_288 },
+        rates: .Some(TransferRates { download: 2048.0, upload: 0.0 }),
+    }
+}
+
+test "network formats binary rates and preserves exact plain byte counts" {
+    let reading = test_network_reading()
+    let (speeds, totals) = network_lines(reading, false)
+    assert speeds == "Network  Office LAN  Download 2.00 KiB/s  Upload 0.00 B/s"
+    assert totals == "Received 1048576 B  Sent 524288 B  Total 1572864 B"
+    let (_, live) = network_lines(reading, true)
+    assert live.contains("Received 1.00 MiB  Sent 512.00 KiB  Total 1.50 MiB")
+}
+
+test "network keeps totals on a fresh baseline and prevents sum overflow" {
+    let reading = test_network_reading()
+    reading.rates = .None
+    reading.traffic = Traffic { received: std.u64.MAX, sent: 1 }
+    let (speeds, totals) = network_lines(reading, false)
+    assert speeds.contains("Download N/A  Upload N/A")
+    assert totals == "Received 18446744073709551615 B  Sent 1 B  Total N/A"
+}
+
+test "network terminal names cannot inject extra rows or overflow the console" {
+    let reading = test_network_reading()
+    reading.name = "LAN\n\r${std.text.repeat("音楽", 32)}"
+    reading.rates = .Some(TransferRates { download: 1023.9999, upload: 1_073_741_824.0 })
+    let (speeds, totals) = network_lines(reading, true)
+    assert !speeds.contains("\n") && !speeds.contains("\r") && speeds.contains("…")
+    assert std.text.str_width(speeds) < 80 && std.text.str_width(totals) < 80
+    let (plain, _) = network_lines(reading, false)
+    assert plain.contains("LAN\\n\\r") && !plain.contains("…")
+}
+
+test "network sums multiple interfaces and leaves individual readings intact on overflow" {
+    let lines: Vec<str> = []
+    append_network(mut lines, .Ok([test_network_reading(), test_network_reading()]), false)
+    assert lines.len() == 5 && lines[4] == "Network  Sum across 2 interfaces  3145728 B"
+    let large = test_network_reading()
+    large.traffic = Traffic { received: std.u64.MAX, sent: 0 }
+    lines.clear()
+    append_network(mut lines, .Ok([move large, test_network_reading()]), false)
+    assert lines[1].contains("Total 18446744073709551615 B")
+    assert lines[3].contains("Total 1572864 B") && lines[4].ends_with("N/A")
+}
+
+test "network redraw clears disappeared adapters and handles empty and failed tables" {
+    provide { std.sys.Stdio.Capture } {
+        let live = write_frame("CPU", .Invalid, .Ok([]), .Ok([test_network_reading()]), true, 0)?
+        assert live == 6
+        std.sys.Stdio.Capture.clear_stdout()
+        let empty = write_frame("CPU", .Invalid, .Ok([]), .Ok([]), true, live)?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert empty == 5 && output.contains("[6A") && output.ends_with("[1A")
+        assert output.contains("Network  No active interfaces")
+        std.sys.Stdio.Capture.clear_stdout()
+        let _ = write_frame("CPU  5.0%", memory_reading(8, 4, 16, 8), .Ok([test_volume()]), .Err(5), false, 0)?
+        let plain = std.sys.Stdio.Capture.stdout_text()?
+        assert plain.lines().len() == 1 && plain.contains("Network  N/A    GetIfTable2 failed (Windows error 5)")
+        assert plain.contains("CPU  5.0%") && plain.contains("RAM  50.0%") && plain.contains("Disk C: Data")
+    }
+}

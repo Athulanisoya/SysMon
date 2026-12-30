@@ -1,6 +1,6 @@
 namespace sysmon
 
-/// Watch CPU utilization, physical RAM, virtual address space and local disk capacity.
+/// Watch CPU utilization, RAM, virtual address space, disk capacity and network traffic.
 @derive(Copy, cli.Command)
 @cli.Command(name: "SysMon", version: "0.1.0")
 priv struct Options {
@@ -11,7 +11,7 @@ priv struct Options {
 }
 
 priv fn monitor(options: Options)
-    needs { WindowsCpu, WindowsMemory, WindowsDisk, WindowsConsole, std.sys.Clock, std.sys.Stdio }
+    needs { WindowsCpu, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsConsole, std.Unsafe, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError } {
     let interval_ns = options.interval_ms * 1_000_000
     let limit = options.count ?? std.u64.MAX
@@ -26,22 +26,25 @@ priv fn monitor(options: Options)
         std.sys.Stdio.eprintln("Initial GetSystemTimes failed (Windows error $code)")
     }
     let sampler = cpu_sampler(first)
+    let baseline = NetworkBaseline { counters: Map.new() }
+    let table = read_network()
+    let initial = record_network(mut baseline, move table, std.sys.Clock.now())
     let rows: u64 = 0
     if interactive {
         let pid = std.os.current_pid()
         std.sys.Stdio.write_out("SysMon  |  PID $pid  |  ${options.interval_ms} ms  |  CPU window $HISTORY_SIZE  |  Ctrl+C to stop\n")?
         if redraw {
-            rows = write_frame("CPU  Measuring first interval...", read_memory(), read_disks(), true, 0)?
+            rows = write_frame("CPU  Measuring first interval...", read_memory(), read_disks(), initial, true, 0)?
         } else {
             std.sys.Stdio.write_out("CPU  Measuring first interval...\n")?
         }
     }
     for _ in 0..limit {
         wait_for_sample(measured_at, interval_ns)
-        let sample = sample_system(mut sampler)
+        let sample = sample_system(mut sampler, mut baseline)
         measured_at = sample.cpu_at_ns
         let cpu = cpu_line(sample.cpu, cpu_stats(sampler.history), redraw)
-        rows = write_frame(move cpu, sample.memory, sample.disks, redraw, rows)?
+        rows = write_frame(move cpu, sample.memory, sample.disks, sample.network, redraw, rows)?
     }
 }
 
@@ -56,7 +59,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
             std.sys.Stdio.eprintln("--count must be positive")
             return 2
         }
-        provide { WindowsCpu, WindowsMemory, WindowsDisk, WindowsConsole } {
+        provide { WindowsCpu, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsConsole, std.Unsafe } {
             monitor(options)?
         }
         0
