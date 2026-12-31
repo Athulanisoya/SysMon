@@ -8,22 +8,24 @@ test "process records match the Windows x64 SDK" {
 }
 
 test "process snapshot includes the test process with time memory and status" {
-    provide { WindowsProcesses, std.sys.Clock.Test } {
-        assert WindowsProcesses.processor_count(std.u16.MAX) > 0
-        let result = read_processes()
-        let pid = std.os.current_pid()
-        let found = false
-        if result is .Ok(rows) {
-            for row in rows {
-                assert row.pid != 0
-                if row.pid == pid {
-                    assert !row.name.is_empty() && row.status == .Active
-                    assert row.times is .Some(t) && t.created > 0
-                    assert row.memory is .Some(m) && m.working_set > 0 && m.private_bytes > 0
-                    found = true
+    provide { std.Unsafe } {
+        provide { WindowsProcesses, std.sys.Clock.Test } {
+            assert WindowsProcesses.processor_count(std.u16.MAX) > 0
+            let result = read_processes()
+            let pid = std.os.current_pid()
+            let found = false
+            if result is .Ok(rows) {
+                for row in rows {
+                    assert row.pid != 0
+                    if row.pid == pid {
+                        assert !row.name.is_empty() && row.status == .Active
+                        assert row.times is .Some(t) && t.created > 0
+                        assert row.memory is .Some(m) && m.working_set > 0 && m.private_bytes > 0
+                        found = true
+                    }
                 }
             }
+            assert found
         }
-        assert found
     }
 }

@@ -6,7 +6,7 @@ priv fn load_replay_page(mut state: Dashboard, db: u64, ceiling: i64, page_size:
     needs { WindowsSqlite, std.Unsafe } fails { HistoryError } {
     let statement = history_page(db, ceiling, state.page * page_size, page_size)?
     defer sqlite_finalize(statement)
-    state.points = std.VecDeque.with_capacity<ChartPoint>(page_size)
+    state.points = std.VecDeque.with_capacity<ChartPoint>(std.num.min(INITIAL_POINTS, page_size))
     state.hardware.seen = Map.new()
     state.hardware.page = 0
     state.cursor = .None
@@ -43,7 +43,8 @@ priv fn sync_replay(mut state: Dashboard, db: u64) -> bool
     true
 }
 
-priv fn replay_dashboard(path: str, explorer: bool, hardware: bool) needs { WindowsSqlite, std.Unsafe, ui.WindowHost }
+priv fn replay_dashboard(path: str, explorer: bool, hardware: bool, move profile: RunProfile)
+    needs { WindowsSqlite, std.Unsafe, ui.WindowHost, std.sys.Clock, std.sys.Stdio }
     fails { DashboardError, HistoryError } {
     let db = sqlite_open(path, true)?
     defer sqlite_close(db)
@@ -51,21 +52,25 @@ priv fn replay_dashboard(path: str, explorer: bool, hardware: bool) needs { Wind
     let ceiling = sqlite_scalar(db, c"SELECT coalesce(max(id), 0) FROM samples")?
     let state = new_dashboard(1000, .Cpu, false)
     state.replay = true
+    state.profile = move profile
+    defer finish_profile(state.profile)
     state.explorer.open = explorer
     state.hardware.open = hardware
     state.range_ms = 0
+    let loading = profile_clock(state.profile)
     load_replay_page(mut state, db, ceiling, CHART_LIMIT)?
+    if state.profile.enabled { observe_time(mut state.profile.report.storage, loading, std.sys.Clock.now()) }
     let host = open_dashboard(true)?
     defer host.window.close()
     loop {
-        paint_dashboard(mut host.window, mut host.scene, state)
+        paint_dashboard(mut host.window, mut host.scene, mut state)
         let previous = state.page
         if !dashboard_input(mut host, mut state, 1000) { return }
+        let read = profile_clock(state.profile)
         if previous != state.page {
             load_replay_page(mut state, db, ceiling, CHART_LIMIT)?
-            host.scene.invalidate()
-        } else if sync_replay(mut state, db)? {
-            host.scene.invalidate()
-        }
+        } else if !sync_replay(mut state, db)? { continue }
+        if state.profile.enabled { observe_time(mut state.profile.report.storage, read, std.sys.Clock.now()) }
+        host.scene.invalidate()
     }
 }

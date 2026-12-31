@@ -1,0 +1,111 @@
+namespace sysmon
+
+// Windows SDK winternl.h, SYSTEM_BASICPROCESS_INFORMATION on x64.
+// The final three fields are the length-prefixed UNICODE_STRING ImageName.
+@repr(C)
+@derive(Copy)
+priv struct BasicProcess {
+    next: u32
+    pid: u64
+    parent: u64
+    sequence: u64
+    length: u16
+    capacity: u16
+    name: u64
+}
+
+@derive(Copy)
+priv struct ProcessQuery {
+    address: u64 = 0
+    unavailable: bool = false
+    used_basic: bool = false
+    bytes: u32 = 65536
+}
+
+// Reject a partial record, backward link or out-of-buffer name before
+// following any pointer. A malformed result discards the entire snapshot.
+priv fn valid_process_record(row: BasicProcess, start: u64, remaining: u64) -> bool {
+    let header = std.mem.size_of<BasicProcess>()
+    if remaining < header || row.pid > std.u32.MAX.to_u64() { return false }
+    let next = row.next.to_u64()
+    if next != 0 && (next < header || next % 8 != 0 || next > remaining - header) { return false }
+    if row.length == 0 { return true }
+    if row.length > row.capacity || row.length > 520 || row.length % 2 != 0 { return false }
+    if row.name < start || row.name % 2 != 0 { return false }
+    let span = if next == 0 { remaining } else { next }
+    let offset = row.name - start
+    offset >= header && offset <= span && row.length.to_u64() <= span - offset
+}
+
+priv fn decode_process_list(base: u64, written: u64) -> Option<Vec<ProcessInfo>>
+    needs { WindowsProcesses, std.sys.Clock, std.Unsafe } {
+    let rows = Vec.with_capacity<ProcessInfo>(written / 80)
+    let pos: u64 = 0
+    while pos < written {
+        if written - pos < std.mem.size_of<BasicProcess>() { return .None }
+        let row = std.ffi.Ptr.from_raw<BasicProcess>(base + pos).read()
+        if !valid_process_record(row, base + pos, written - pos) { return .None }
+        if row.pid != 0 {
+            let units: [u16; 260] = [0; 260]
+            let count = row.length.to_u64() / 2
+            if count > 0 {
+                let text = std.ffi.Ptr.from_raw<u16>(row.name)
+                for i in 0..count { units[i] = text.read_at(i) }
+            }
+            let label = std.sys.utf16_slice_to_utf8(units[..count]) ?? ""
+            rows.push(read_process(row.pid.to_u32(), move label))
+        }
+        if row.next == 0 { break }
+        pos += row.next.to_u64()
+    }
+    if rows.is_empty() { return .None }
+    .Some(move rows)
+}
+
+priv fn free_process_list(base: u64) needs { WindowsProcesses } {
+    let _ = WindowsProcesses.release(base)
+}
+
+priv fn basic_processes(mut query: ProcessQuery) -> Option<Vec<ProcessInfo>>
+    needs { WindowsProcesses, std.sys.Clock, std.Unsafe } {
+    if query.unavailable { return .None }
+    if query.address == 0 {
+        let module = WindowsProcesses.module(std.sys.utf8_to_utf16_nul("ntdll.dll"))
+        if module != 0 { query.address = WindowsProcesses.procedure(module, c"NtQuerySystemInformation") }
+        if query.address == 0 {
+            query.unavailable = true
+            return .None
+        }
+    }
+    // Bound retries and scratch space even if the process count changes.
+    for _ in 0..4 {
+        let base = WindowsProcesses.allocate(0x40, query.bytes.to_u64())
+        if base == 0 { return .None }
+        defer free_process_list(base)
+        let written: u32 = 0
+        let status = WindowsProcesses.basic(query.address, 252, base, query.bytes, mut written)
+        if status == -1073741821 { // STATUS_INVALID_INFO_CLASS on older Windows
+            query.unavailable = true
+            return .None
+        }
+        if status == -1073741820 || status == -1073741789 { // Length mismatch or buffer too small
+            let size = std.num.max(query.bytes.to_u64() * 2, written.to_u64())
+            if size > 16_777_216 { return .None }
+            query.bytes = size.to_u32()
+            continue
+        }
+        if status != 0 || written > query.bytes { return .None }
+        return decode_process_list(base, written.to_u64())
+    }
+    .None
+}
+
+priv fn process_snapshot(mut query: ProcessQuery) -> Result<Vec<ProcessInfo>, u32>
+    needs { WindowsProcesses, std.sys.Clock, std.Unsafe } {
+    if move basic_processes(mut query) is .Some(entries) {
+        query.used_basic = true
+        return .Ok(move entries)
+    }
+    query.used_basic = false
+    read_processes()
+}

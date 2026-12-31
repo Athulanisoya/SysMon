@@ -38,6 +38,11 @@ priv struct ProcessHandle {
 }
 
 priv extern service WindowsProcesses {
+    fn module(@ptr name: [u16]) -> u64 = "GetModuleHandleW"
+    fn procedure(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn allocate(flags: u32, bytes: u64) -> u64 = "LocalAlloc"
+    fn release(address: u64) -> u64 = "LocalFree"
+    @indirect fn basic(address: u64, kind: u32, buffer: u64, capacity: u32, mut written: u32) -> i32
     fn snapshot(flags: u32, pid: u32) -> ProcessHandle = "CreateToolhelp32Snapshot"
     fn first(snapshot: ProcessHandle, mut entry: ProcessEntry32W) -> i32 = "Process32FirstW"
     fn next(snapshot: ProcessHandle, mut entry: ProcessEntry32W) -> i32 = "Process32NextW"
@@ -72,9 +77,19 @@ priv fn process_memory(handle: ProcessHandle) -> Option<ProcessMemory> needs { W
     .Some(ProcessMemory { working_set: data.working_set, private_bytes: data.private_bytes })
 }
 
-priv fn read_process(entry: ProcessEntry32W) -> ProcessInfo needs { WindowsProcesses, std.sys.Clock } {
-    let pid = entry.pid
-    let label = std.sys.utf16_slice_to_utf8(entry.executable) ?? ""
+// Profiling uses a single limited query on SysMon, even with --top 0.
+priv fn profile_self(mut p: RunProfile) needs { WindowsProcesses, std.sys.Clock } {
+    if !p.enabled { return }
+    let .Some(handle) = WindowsProcesses.open(0x1000, 0, std.os.current_pid()) else {
+        profile_resources(mut p, .None, .None, 0)
+        return
+    }
+    defer close_process_handle(handle)
+    let count = WindowsProcesses.processor_count(std.u16.MAX)
+    profile_resources(mut p, process_times(handle), process_memory(handle), count)
+}
+
+priv fn read_process(pid: u32, move label: str) -> ProcessInfo needs { WindowsProcesses, std.sys.Clock } {
     let name = if label.is_empty() { "PID $pid" } else { move label }
     // PROCESS_QUERY_LIMITED_INFORMATION. A protected process still has a snapshot row.
     let .Some(handle) = WindowsProcesses.open(0x1000, 0, pid) else {
@@ -100,7 +115,7 @@ priv fn read_processes() -> Result<Vec<ProcessInfo>, u32> needs { WindowsProcess
     let found = WindowsProcesses.first(snapshot, mut entry)
     while found != 0 {
         // PID 0 represents idle time, already included in the system CPU calculation.
-        if entry.pid != 0 { rows.push(read_process(entry)) }
+        if entry.pid != 0 { rows.push(read_process(entry.pid, std.sys.utf16_slice_to_utf8(entry.executable) ?? "")) }
         found = WindowsProcesses.next(snapshot, mut entry)
     }
     let code = WindowsProcesses.last_error()

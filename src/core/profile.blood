@@ -1,0 +1,112 @@
+namespace sysmon
+
+// Online measurements keep a constant amount of state, independent of
+// session length. Duration fields in the public report use milliseconds.
+@derive(Copy, std.Json)
+priv struct Timing {
+    count: u64 = 0
+    last_ms: f64 = 0.0
+    mean_ms: f64 = 0.0
+    max_ms: f64 = 0.0
+}
+
+priv fn observe_time(mut timing: Timing, start: u64, end: u64) {
+    if end < start { return }
+    let ms = (end - start).to_f64() / 1_000_000.0
+    timing.count += 1
+    timing.last_ms = ms
+    timing.mean_ms += (ms - timing.mean_ms) / timing.count.to_f64()
+    if ms > timing.max_ms { timing.max_ms = ms }
+}
+
+@derive(std.Json)
+priv struct ProfileReport {
+    mode: str = "cli"
+    process_source: str = "off"
+    first_frame_ms: Option<f64> = .None
+    first_sample_ms: Option<f64> = .None
+    cpu_percent: Option<f64> = .None
+    mean_cpu_percent: Option<f64> = .None
+    working_set_bytes: Option<u64> = .None
+    private_bytes: Option<u64> = .None
+    peak_sampled_working_set_bytes: Option<u64> = .None
+    interval: Timing = Timing {}
+    late_by: Timing = Timing {}
+    missed_intervals: u64 = 0
+    collect: Timing = Timing {}
+    system: Timing = Timing {}
+    disks_and_gpu: Timing = Timing {}
+    processes: Timing = Timing {}
+    model: Timing = Timing {}
+    present: Timing = Timing {}
+    storage: Timing = Timing {}
+}
+
+priv struct RunProfile {
+    enabled: bool = false
+    expanded: bool = false
+    started: u64 = 0
+    previous: Option<ProcessTimes> = .None
+    cpu_samples: u64 = 0
+    report: ProfileReport = ProfileReport {}
+}
+
+priv fn profile_clock(p: RunProfile) -> u64 needs { std.sys.Clock } {
+    if p.enabled { std.sys.Clock.now() } else { 0 }
+}
+
+priv fn begin_profile(enabled: bool, start: u64, move mode: str) -> RunProfile {
+    RunProfile { enabled, started: start, report: ProfileReport { mode } }
+}
+
+priv fn profile_resources(mut p: RunProfile, now: Option<ProcessTimes>, memory: Option<ProcessMemory>, processors: u32) {
+    p.report.cpu_percent = .None
+    if now is .Some(current) && p.previous is .Some(last) {
+        if process_cpu(last, current, processors) is .Some(cpu) {
+            p.cpu_samples += 1
+            let mean = p.report.mean_cpu_percent ?? 0.0
+            p.report.cpu_percent = .Some(cpu)
+            p.report.mean_cpu_percent = .Some(mean + (cpu - mean) / p.cpu_samples.to_f64())
+        }
+    }
+    p.previous = now
+    if memory is .Some(m) {
+        p.report.working_set_bytes = .Some(m.working_set)
+        p.report.private_bytes = .Some(m.private_bytes)
+        let peak = p.report.peak_sampled_working_set_bytes ?? 0
+        p.report.peak_sampled_working_set_bytes = .Some(std.num.max(peak, m.working_set))
+    } else {
+        p.report.working_set_bytes = .None
+        p.report.private_bytes = .None
+    }
+}
+
+priv fn observe_interval(mut report: ProfileReport, previous: u64, current: u64, target_ms: u64) {
+    if current <= previous || target_ms == 0 || target_ms > 60_000 { return }
+    let elapsed = current - previous
+    let target = target_ms * 1_000_000
+    observe_time(mut report.interval, previous, current)
+    let late = if elapsed > target { elapsed - target } else { 0 }
+    observe_time(mut report.late_by, 0, late)
+    report.missed_intervals += late / target
+}
+
+priv fn profile_collection(mut p: RunProfile, sample: SystemSample, start: u64, previous: u64,
+    interval_ms: u64, basic: bool) {
+    if !p.enabled { return }
+    if p.report.first_sample_ms.is_none() && sample.processes_at_ns >= p.started {
+        p.report.first_sample_ms = .Some((sample.processes_at_ns - p.started).to_f64() / 1_000_000.0)
+    }
+    observe_interval(mut p.report, previous, sample.cpu_at_ns, interval_ms)
+    observe_time(mut p.report.collect, start, sample.processes_at_ns)
+    observe_time(mut p.report.system, start, sample.network_at_ns)
+    observe_time(mut p.report.disks_and_gpu, sample.network_at_ns, sample.gpu_at_ns)
+    if !(sample.processes is .Disabled) {
+        p.report.process_source = if basic { "basic" } else { "toolhelp" }
+        observe_time(mut p.report.processes, sample.gpu_at_ns, sample.processes_at_ns)
+    }
+}
+
+priv fn finish_profile(p: RunProfile) needs { std.sys.Stdio } {
+    if p.enabled { std.sys.Stdio.eprintln("SysMon profile ${std.json.encode(p.report)}") }
+}

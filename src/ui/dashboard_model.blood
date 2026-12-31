@@ -5,6 +5,8 @@ priv enum ChartMetric { Cpu, Memory, Gpu, Disk }
 
 // The CLI's 60-reading CPU average stays independent of the chart buffer.
 priv const CHART_LIMIT: u64 = 3600
+// The deque reserves both ends. Grow on demand in short sessions.
+priv const INITIAL_POINTS: u64 = 64
 
 // Keep only the currently displayed process table and alert details.
 priv struct ChartPoint {
@@ -44,12 +46,13 @@ priv struct Dashboard {
     overview_limit: u64 = 5
     explorer: Explorer = Explorer {}
     hardware: Hardware = Hardware {}
+    profile: RunProfile = RunProfile {}
 }
 
 priv fn new_dashboard(ms: u64, sort: ProcessSort, recording: bool) -> Dashboard {
     Dashboard {
         initial_ms: ms, interval_ms: ms, sort, recording,
-        points: std.VecDeque.with_capacity<ChartPoint>(CHART_LIMIT),
+        points: std.VecDeque.with_capacity<ChartPoint>(INITIAL_POINTS),
     }
 }
 

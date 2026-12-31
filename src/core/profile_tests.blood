@@ -1,0 +1,97 @@
+namespace sysmon
+
+test "profile running mean counts zero durations and rejects reversed clocks" {
+    let timing = Timing {}
+    observe_time(mut timing, 9, 8)
+    assert timing.count == 0
+    observe_time(mut timing, 13, 13)
+    observe_time(mut timing, 10, 3_000_010)
+    observe_time(mut timing, 100, 1_500_100)
+    assert timing.count == 3 && timing.last_ms == 1.5
+    assert timing.mean_ms == 1.5 && timing.max_ms == 3.0
+}
+
+test "profile intervals use the requested period and count full missed deadlines" {
+    let r = ProfileReport {}
+    observe_interval(mut r, 0, 10, 0)
+    observe_interval(mut r, 10, 1, 250)
+    observe_interval(mut r, 1, 1, 100)
+    assert r.interval.count == 0
+    observe_interval(mut r, 0, 100_000_000, 100)
+    observe_interval(mut r, 100_000_000, 450_000_000, 100)
+    observe_interval(mut r, 450_000_000, 949_000_000, 500)
+    assert r.interval.count == 3 && r.missed_intervals == 2
+    assert r.late_by.max_ms == 250.0 && r.late_by.last_ms == 0.0
+}
+
+test "profile CPU skips missing intervals and keeps sampled peak working set" {
+    let p = begin_profile(true, 0, "cli")
+    let mem = ProcessMemory { working_set: 987654, private_bytes: 900000 }
+    profile_resources(mut p, .Some(test_times(1, 0, 0, 0)), .Some(mem), 2)
+    assert p.report.cpu_percent.is_none() && p.report.working_set_bytes == .Some(987654)
+    profile_resources(mut p, .Some(test_times(1, 10_000_000, 0, 1_000_000_000)), .None, 2)
+    assert p.report.cpu_percent == .Some(50.0) && p.report.private_bytes.is_none()
+    profile_resources(mut p, .None, .None, 2)
+    profile_resources(mut p, .Some(test_times(1, 30_000_000, 0, 3_000_000_000)), .None, 2)
+    assert p.report.cpu_percent.is_none() && p.report.peak_sampled_working_set_bytes == .Some(987654)
+    profile_resources(mut p, .Some(test_times(1, 30_000_000, 0, 4_000_000_000)), .None, 2)
+    assert p.report.cpu_percent == .Some(0.0) && p.report.mean_cpu_percent == .Some(25.0)
+}
+
+test "profile acquisition times cover one frame and do not change disabled reports" {
+    let sample = example_frame()
+    sample.cpu_at_ns = 500_000_000
+    sample.network_at_ns = 501_000_000
+    sample.gpu_at_ns = 503_000_000
+    sample.processes_at_ns = 506_000_000
+    let p = RunProfile {}
+    profile_collection(mut p, sample, 500_000_000, 0, 500, true)
+    assert p.report.collect.count == 0
+    p.enabled = true
+    profile_collection(mut p, sample, 500_000_000, 0, 500, true)
+    assert p.report.first_sample_ms == .Some(506.0) && p.report.process_source == "basic"
+    assert p.report.collect.last_ms == 6.0 && p.report.system.last_ms == 1.0
+    assert p.report.disks_and_gpu.last_ms == 2.0 && p.report.processes.last_ms == 3.0
+    assert !std.json.encode(p.report).contains("file")
+}
+
+test "profile cadence accounting agrees with elapsed whole periods" (seed: u64, mut t: std.Tape) {
+    let target = t.uint_span(100, 60000)
+    let elapsed = t.uint_span(1, 500_000_000_000)
+    let start = t.uint_span(0, 1_000_000_000)
+    let r = ProfileReport {}
+    observe_interval(mut r, start, start + elapsed, target)
+    let periods = elapsed / (target * 1_000_000)
+    assert r.missed_intervals == (if periods == 0 { 0 } else { periods - 1 })
+    assert r.late_by.last_ms >= 0.0 && r.late_by.last_ms <= r.interval.last_ms
+}
+
+test "profile CLI emits one parseable stderr summary and preserves stdout" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test } {
+        for arg in ["--profile", "-i", "250", "-n", "3", "--gpu", "off", "--top", "0"] {
+            std.sys.Env.Test.push_arg(arg)
+        }
+        assert main() == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.lines().len() == 3
+        let line = std.sys.Stdio.Capture.stderr_text()?.trim()
+        let prefix = "SysMon profile "
+        assert line.starts_with(prefix)
+        let report = std.json.decode<ProfileReport>(line[prefix.len()..])?
+        assert report.interval.mean_ms == 250.0 && report.collect.count == 3
+        assert report.missed_intervals == 0 && report.processes.count == 0
+        assert report.mode == "cli" && report.first_sample_ms == .Some(250.0)
+        assert std.sys.Clock.Test.reading() == 750_000_000
+    }
+}
+
+test "profile is opt in and incompatible with JSON export" {
+    let args = cli.parse<Options>([])?
+    assert !args.profile
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test } {
+        finish_profile(RunProfile {})
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        for arg in ["--profile", "--history", "file.db", "--history-last", "2"] { std.sys.Env.Test.push_arg(arg) }
+        assert main() == 2 && std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--profile cannot be combined")
+    }
+}

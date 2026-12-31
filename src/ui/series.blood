@@ -48,7 +48,8 @@ priv fn emit_extremes(mut vertices: Vec<Vertex>, low: Vertex, high: Vertex) {
 // Two endpoints and at most two extrema per time bucket fit the native
 // canvas's 128 triangles. Statistics and inspection use every raw reading.
 priv fn build_series(state: Dashboard, window: ChartWindow, source: ChartSeries) -> Series {
-    let data = Series {}
+    let capacity = std.num.min(64u64, window.last - window.first + 1)
+    let data = Series { vertices: Vec.with_capacity<Vertex>(capacity) }
     let dense = window.last - window.first >= 64
     let run: u64 = 0
     let bucket: u64 = 0

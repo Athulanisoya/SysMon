@@ -6,6 +6,7 @@ priv struct DashboardError {}
 priv enum DashMsg {
     Explore(ExplorerAction), Search(ui.FieldChange),
     Hardware(HardwareAction),
+    ToggleProfile,
     Select(ChartMetric), Refresh, Sort, Close, Range(u64), Fit, Scrub(f32), Peak(u64),
     Previous, Next, First, Latest, Hold, Older, Newer,
 }
@@ -14,6 +15,7 @@ priv fn dash_update(mut state: Dashboard, move msg: DashMsg, move cmds: ui.Cmds<
     match move msg {
         .Explore(action) => explorer_action(mut state.explorer, state.row, action),
         .Hardware(action) => hardware_action(mut state.hardware, action),
+        .ToggleProfile => { state.profile.expanded = !state.profile.expanded },
         .Search(change) => explorer_edit(mut state.explorer, state.row, change),
         .Select(metric) => { state.selected = metric },
         .Refresh => { state.interval_ms = next_refresh(state.interval_ms, state.initial_ms) },
@@ -62,6 +64,7 @@ priv fn dash_draw(state: Dashboard, mut v: ui.View<DashMsg>) {
     let style = v.style(ui.Style { bg: .Some(color(0x0d131d)), pad: ui.Insets.xy(margin, 18.0) })
     v.col("root", ui.Box { h: .Fill, style, gap: 18.0 }) { mut v =>
         dashboard_header(mut v, state)
+        if state.profile.enabled { profile_panel(mut v, state.profile, compact) }
         if state.explorer.open {
             draw_explorer(mut v, state, compact)
         } else if state.hardware.open {
@@ -100,17 +103,25 @@ priv fn dashboard_input(mut host: DashboardHost, mut state: Dashboard, wait: u64
     host.window.poll_inputs_with(wait, mut into, mut host.scene, mut state, ui.OutlineText {}, dash_draw, dash_update)
 }
 
-priv fn paint_dashboard(mut window: ui.Window, mut scene: ui.Scene<DashMsg>, state: Dashboard)
-    needs { ui.WindowHost } {
+priv fn paint_dashboard(mut window: ui.Window, mut scene: ui.Scene<DashMsg>, mut state: Dashboard)
+    needs { ui.WindowHost, std.sys.Clock } {
+    let start = profile_clock(state.profile)
     let kind = scene.step_host_with(state, mut window, dash_draw)
     if !(kind is .Idle) || window.has_pending_submit() {
         let _ = window.present(mut scene, kind, scene.wants_frame())
+        if state.profile.enabled {
+            let end = std.sys.Clock.now()
+            observe_time(mut state.profile.report.present, start, end)
+            if state.profile.report.first_frame_ms.is_none() && end >= state.profile.started {
+                state.profile.report.first_frame_ms = .Some((end - state.profile.started).to_f64() / 1_000_000.0)
+            }
+        }
     }
 }
 
 // The host owns the event wait. Always drain input, even when a slow collector
 // has already used the interval. Only the outer loop may take a new sample.
-priv fn run_dashboard(options: Options, writer: Option<HistoryWriter>, start_ns: u64,
+priv fn run_dashboard(options: Options, writer: Option<HistoryWriter>, started: u64, start_ns: u64,
     mut sampler: CpuSampler, mut logical: CoreSampler, mut baseline: NetworkBaseline,
     mut graphics: GpuSampler, mut processes: ProcessSampler, mut alarms: AlertMonitor)
     needs { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses,
@@ -119,30 +130,42 @@ priv fn run_dashboard(options: Options, writer: Option<HistoryWriter>, start_ns:
     let host = open_dashboard(false)?
     defer host.window.close()
     let state = new_dashboard(options.interval_ms, processes.sort, writer.is_some())
+    state.profile = begin_profile(options.profile, started, "dashboard")
+    defer finish_profile(state.profile)
+    profile_self(mut state.profile)
     state.overview_limit = options.top
     state.explorer.open = options.explorer
     state.hardware.open = options.hardware
     if processes.sort == .Memory { state.explorer.order = process_order_for(.WorkingSet) }
     let measured_at = start_ns
-    paint_dashboard(mut host.window, mut host.scene, state)
+    paint_dashboard(mut host.window, mut host.scene, mut state)
     for _ in 0..(options.count ?? std.u64.MAX) {
         loop {
             let wait = dashboard_wait(measured_at, std.sys.Clock.now(), state.interval_ms)
             if !dashboard_input(mut host, mut state, wait) { return }
             if dashboard_wait(measured_at, std.sys.Clock.now(), state.interval_ms) == 0 { break }
-            paint_dashboard(mut host.window, mut host.scene, state)
+            paint_dashboard(mut host.window, mut host.scene, mut state)
         }
         processes.sort = state.sort
+        let capture = profile_clock(state.profile)
         let sample = sample_system(mut sampler, mut logical, mut baseline, mut graphics, mut processes)
+        profile_collection(mut state.profile, sample, capture, measured_at, state.interval_ms, processes.query.used_basic)
+        profile_self(mut state.profile)
         sample.alerts = evaluate_alerts(mut alarms, sample)
         let utc = std.time.format_rfc3339(std.sys.Clock.wall())
         report_alerts(sample.alerts, utc)
         let previous_ns = measured_at
         measured_at = sample.cpu_at_ns
         let row = history_sample(move sample, move utc, state.interval_ms, previous_ns, true)
-        if writer is .Some(store) { save_dashboard_sample(store, mut row, options.top)? }
+        if writer is .Some(store) {
+            let writing = profile_clock(state.profile)
+            save_dashboard_sample(store, mut row, options.top)?
+            if state.profile.enabled { observe_time(mut state.profile.report.storage, writing, std.sys.Clock.now()) }
+        }
+        let updating = profile_clock(state.profile)
         update_dashboard(mut state, move row)
+        if state.profile.enabled { observe_time(mut state.profile.report.model, updating, std.sys.Clock.now()) }
         host.scene.invalidate()
-        paint_dashboard(mut host.window, mut host.scene, state)
+        paint_dashboard(mut host.window, mut host.scene, mut state)
     }
 }

@@ -1,0 +1,33 @@
+namespace sysmon
+
+// Pure workloads keep Windows activity outside the timed loop.
+pub fn bench_gpu_instance(mut b: std.perf.Bencher) -> u64 {
+    let names = [
+        "pid_19_luid_0x00000000_0x00012345_phys_0_eng_7_engtype_3D",
+        "pid_2034_luid_0x00000001_0x0000AABB_phys_1_eng_4_engtype_Video_Decode",
+    ]
+    let sum: u64 = 0
+    while b.step() {
+        for name in names {
+            if parse_gpu_engine(name) is .Some(key) { sum = sum.wrapping_add(key.0.luid + key.1.to_u64()) }
+        }
+    }
+    sum
+}
+
+pub fn bench_hardware_chart(mut b: std.perf.Bencher) -> u64 {
+    let state = new_dashboard(250, .Cpu, false)
+    state.range_ms = 0
+    for i in 0..CHART_LIMIT {
+        let point = ChartPoint { utc_ms: i.to_i64() * 250 }
+        point.hardware.cores = [.Some((i % 101).to_f64())]
+        append_point(mut state, move point, 250)
+    }
+    let window = chart_window(state)
+    let sum: u64 = 0
+    while b.step() {
+        let data = build_series(state, window, .Device(.Core(0), .Load))
+        sum = sum.wrapping_add(data.vertices.len() + data.high.to_u64())
+    }
+    sum
+}

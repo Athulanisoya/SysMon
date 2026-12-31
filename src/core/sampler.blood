@@ -66,10 +66,11 @@ priv fn sample_gpu(mut sampler: GpuSampler) -> GpuReport needs { WindowsGpu, Win
 }
 
 priv fn sample_processes(mut sampler: ProcessSampler, memory: MemoryReading) -> ProcessReport
-    needs { WindowsProcesses, std.sys.Clock } {
+    needs { WindowsProcesses, std.Unsafe, std.sys.Clock } {
     if sampler.top == 0 { return .Disabled }
     let processors = WindowsProcesses.processor_count(std.u16.MAX) // ALL_PROCESSOR_GROUPS
-    record_processes(mut sampler, read_processes(), processors, memory)
+    let snapshot = process_snapshot(mut sampler.query)
+    record_processes(mut sampler, move snapshot, processors, memory)
 }
 
 // CPU, GPU, network and individual processes have separate measurement intervals.

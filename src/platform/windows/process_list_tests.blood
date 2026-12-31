@@ -1,0 +1,46 @@
+namespace sysmon
+
+test "process enumeration validates the x64 record and name boundaries" {
+    assert std.mem.size_of<BasicProcess>() == 48
+    assert std.mem.align_of<BasicProcess>() == 8
+    let r = BasicProcess { next: 64, pid: 8, parent: 0, sequence: 1, length: 12, capacity: 14, name: 1048 }
+    assert valid_process_record(r, 1000, 112)
+    assert !valid_process_record(r, 1000, 111)
+    r.name = 999
+    assert !valid_process_record(r, 1000, 112)
+    r.name = 1054
+    assert !valid_process_record(r, 1000, 112)
+    r.name = 1048
+    r.next = 61
+    assert !valid_process_record(r, 1000, 120)
+    r.next = 0
+    r.length = 11
+    assert !valid_process_record(r, 1000, 120)
+    r.length = 12
+    assert valid_process_record(r, 1000, 60)
+    assert !valid_process_record(r, 1000, 59)
+}
+
+test "process enumeration supports the native basic list and forced Tool Help fallback" {
+    provide { std.Unsafe } {
+        provide { WindowsProcesses, std.sys.Clock.Test } {
+            for forced in [false, true] {
+                let query = ProcessQuery { unavailable: forced }
+                let result = process_snapshot(mut query)
+                let found = false
+                if result is .Ok(rows) {
+                    for p in rows {
+                        assert p.pid != 0
+                        if p.pid == std.os.current_pid() {
+                            assert p.times.is_some() && p.memory.is_some() && !p.name.is_empty()
+                            assert !p.name.starts_with("PID ")
+                            found = true
+                        }
+                    }
+                }
+                assert found
+                if forced { assert !query.used_basic }
+            }
+        }
+    }
+}

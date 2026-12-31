@@ -1,0 +1,87 @@
+namespace sysmon
+
+priv fn profile_ms(value: Option<f64>) -> str {
+    if value is .Some(ms) { return "${std.text.fmt_f64_fixed(ms, 2)} ms" }
+    "—"
+}
+
+priv fn profile_memory(value: Option<u64>) -> str {
+    if value is .Some(bytes) { return "${std.text.fmt_f64_fixed(bytes.to_f64() / 1_048_576.0, 1)} MiB" }
+    "—"
+}
+
+priv fn profile_duration(t: Timing) -> str {
+    if t.count == 0 { return "—" }
+    profile_ms(.Some(t.last_ms))
+}
+
+priv fn profile_stat(mut v: ui.View<DashMsg>, title: str, value: str, ink: u32) {
+    v.col(title, ui.Box { gap: 2.0 }) { mut v =>
+        let small = caption(mut v, 11.5, MUTED, false)
+        let number = caption(mut v, 13.0, ink, true)
+        v.text("label", title, small)
+        v.text("reading", value, number)
+    }
+}
+
+priv fn profile_pair(mut v: ui.View<DashMsg>, title: str, t: Timing) {
+    let value = if t.count == 0 { "—" }
+        else { "${std.text.fmt_f64_fixed(t.mean_ms, 2)} / ${std.text.fmt_f64_fixed(t.max_ms, 2)}" }
+    profile_stat(mut v, title, value, INK)
+}
+
+// Present cost refers to the last completed frame. Updating these counters
+// never requests a repaint or schedules an additional sample.
+priv fn profile_panel(mut v: ui.View<DashMsg>, p: RunProfile, compact: bool) {
+    let r = p.report
+    let replay = r.mode == "replay"
+    let style = panel(mut v)
+    let bar = ui.Box { gap: 12.0, align: .Center }
+    v.col("performance", ui.Box { style, gap: 12.0, pad: ui.Insets.xy(15.0, 10.0) }) { mut v =>
+        v.row("summary", bar) { mut v =>
+            let label = if p.expanded { "Profile  −" } else { "Profile  +" }
+            control(mut v, "toggle", label, .ToggleProfile)
+            if replay {
+                profile_stat(mut v, "First frame", profile_ms(r.first_frame_ms), MINT)
+                profile_stat(mut v, "Replay read", profile_duration(r.storage), LILAC)
+            } else {
+                profile_stat(mut v, "SysMon CPU", process_percent(r.cpu_percent), MINT)
+                profile_stat(mut v, "Working set", profile_memory(r.working_set_bytes), LILAC)
+                profile_stat(mut v, "Collection", profile_duration(r.collect), SKY)
+                if !compact {
+                    profile_stat(mut v, "Interval", profile_duration(r.interval), INK)
+                    profile_stat(mut v, "Missed", "${r.missed_intervals}", if r.missed_intervals > 0 { GOLD } else { INK })
+                }
+            }
+            profile_stat(mut v, "Draw + submit", profile_duration(r.present), GOLD)
+        }
+        if p.expanded {
+            if !replay {
+                v.row("startup", bar) { mut v =>
+                    profile_stat(mut v, "First frame", profile_ms(r.first_frame_ms), INK)
+                    profile_stat(mut v, "First sample", profile_ms(r.first_sample_ms), INK)
+                    profile_stat(mut v, "Peak resident", profile_memory(r.peak_sampled_working_set_bytes), LILAC)
+                    profile_stat(mut v, "Samples / missed", "${r.collect.count} / ${r.missed_intervals}", INK)
+                }
+            }
+            let small = caption(mut v, 12.0, SKY, true)
+            v.text("legend", "Mean / maximum   ·   milliseconds", small)
+            if !replay {
+                v.row("sampling", bar) { mut v =>
+                    profile_pair(mut v, "System", r.system)
+                    profile_pair(mut v, "Drives + GPU", r.disks_and_gpu)
+                    profile_pair(mut v, "Processes · ${r.process_source}", r.processes)
+                    profile_pair(mut v, "Collection", r.collect)
+                }
+            }
+            v.row("timings", bar) { mut v =>
+                if !replay {
+                    profile_pair(mut v, "Late by", r.late_by)
+                    profile_pair(mut v, "View update", r.model)
+                }
+                profile_pair(mut v, if replay { "Replay read" } else { "Recording" }, r.storage)
+                profile_pair(mut v, "Draw + submit", r.present)
+            }
+        }
+    }
+}

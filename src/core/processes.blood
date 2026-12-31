@@ -47,6 +47,7 @@ priv struct ProcessSampler {
     top: u64
     sort: ProcessSort
     previous: Map<u32, ProcessTimes>
+    query: ProcessQuery = ProcessQuery {}
 }
 
 @derive(std.Json)

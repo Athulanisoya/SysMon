@@ -10,6 +10,8 @@ priv struct Options {
     explorer: bool
     @cli.Command(help: "Open the native dashboard on device-specific hardware graphs")
     hardware: bool
+    @cli.Command(help: "Show performance timings and emit a JSON summary on stderr at normal exit")
+    profile: bool
     @cli.Command(help: "Browse recorded history read-only (use --gui, --hardware or --explorer)")
     replay: Option<str>
     @cli.Command(short: "i", long: "interval-ms", default: "1000", help: "Refresh interval in milliseconds (100 to 60000)")
@@ -66,12 +68,12 @@ priv fn valid_history_options(options: Options) -> bool {
     count > 0 && count <= MAX_HISTORY_LIMIT
 }
 
-priv fn monitor(options: Options, sort: ProcessSort, move alarms: AlertMonitor)
+priv fn monitor(options: Options, sort: ProcessSort, move alarms: AlertMonitor, started: u64)
     needs { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses,
         WindowsGpu, WindowsGpuCounters, WindowsConsole, WindowsSqlite, ui.WindowHost, std.Unsafe, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, HistoryError, DashboardError } {
     if options.replay is .Some(path) {
-        replay_dashboard(path, options.explorer, options.hardware)?
+        replay_dashboard(path, options.explorer, options.hardware, begin_profile(options.profile, started, "replay"))?
         return
     }
     if options.history is .Some(path) && options.history_last is .Some(count) {
@@ -106,11 +108,16 @@ priv fn monitor(options: Options, sort: ProcessSort, move alarms: AlertMonitor)
     let processes = ProcessSampler { top: options.top, sort, previous: Map.new() }
     let first_memory: MemoryReading = if redraw { read_memory() } else { .Invalid }
     let first_report = sample_processes(mut processes, first_memory)
+    // Counter warm-up can block the thread. Finish it before exposing
+    // a native window, then count window creation toward the first interval.
     if options.gui {
-        run_dashboard(options, writer, measured_at, mut sampler, mut logical, mut baseline,
+        run_dashboard(options, writer, started, measured_at, mut sampler, mut logical, mut baseline,
             mut graphics, mut processes, mut alarms)?
         return
     }
+    let profile = begin_profile(options.profile, started, "cli")
+    defer finish_profile(profile)
+    profile_self(mut profile)
     let screen = Screen { live: redraw, all_cores: options.cores == "all" }
     if interactive {
         let mode = if writer.is_some() {
@@ -132,7 +139,10 @@ priv fn monitor(options: Options, sort: ProcessSort, move alarms: AlertMonitor)
     }
     for index in 0..limit {
         wait_for_sample(measured_at, interval_ns)
+        let capture = profile_clock(profile)
         let sample = sample_system(mut sampler, mut logical, mut baseline, mut graphics, mut processes)
+        profile_collection(mut profile, sample, capture, measured_at, options.interval_ms, processes.query.used_basic)
+        profile_self(mut profile)
         sample.alerts = evaluate_alerts(mut alarms, sample)
         let utc = if writer.is_some() || (!redraw && !sample.alerts.is_empty()) {
             std.time.format_rfc3339(std.sys.Clock.wall())
@@ -148,14 +158,17 @@ priv fn monitor(options: Options, sort: ProcessSort, move alarms: AlertMonitor)
         screen.previous_rows = write_frame(move cpu, sample.memory, sample.disks, sample.network,
             sample.processes, sample.cores, sample.gpu, sample.alerts, screen)?
         if writer is .Some(store) {
+            let writing = profile_clock(profile)
             let row = history_sample(move sample, move utc, options.interval_ms, previous_ns)
             save_history(store, row)?
+            if profile.enabled { observe_time(mut profile.report.storage, writing, std.sys.Clock.now()) }
         }
     }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     try {
+        let started = std.sys.Clock.now()
         let options = cli.parse<Options>(std.os.args())?
         if options.explorer && options.hardware {
             std.sys.Stdio.eprintln("Choose one starting view, --hardware or --explorer")
@@ -191,6 +204,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
             std.sys.Stdio.eprintln("$flag cannot be combined with --history-last")
             return 2
         }
+        if options.profile && options.history_last.is_some() {
+            std.sys.Stdio.eprintln("--profile cannot be combined with --history-last")
+            return 2
+        }
         if !valid_history_options(options) {
             std.sys.Stdio.eprintln("Use --history FILE with at most one of --history-limit N or --history-last N (1 to 1000000)")
             return 2
@@ -208,7 +225,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
         provide { std.Unsafe } {
             provide { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork,
                 WindowsProcesses, WindowsGpu, WindowsGpuCounters, WindowsConsole, WindowsSqlite, ui.WindowHost } {
-                monitor(options, sort, move alarms)?
+                monitor(options, sort, move alarms, started)?
             }
         }
         0

@@ -1,0 +1,40 @@
+namespace sysmon
+
+// A 3,600-point chart needs one bounded vertex buffer. Keep allocation
+// budgets on test wrappers so production helpers remain inlineable.
+@budget(max_heap_allocs: 1, max_buffer_copies: 0)
+priv fn budgeted_chart(state: Dashboard) -> Series {
+    build_series(state, chart_window(state), .Device(.Core(0), .Load))
+}
+
+test "profile chart allocation stays bounded over a full hardware timeline" {
+    let state = new_dashboard(250, .Cpu, false)
+    state.range_ms = 0
+    for i in 0..CHART_LIMIT {
+        let point = ChartPoint { utc_ms: i.to_i64() * 250 }
+        point.hardware.cores = [.Some((i % 101).to_f64())]
+        append_point(mut state, move point, 250)
+    }
+    let series = budgeted_chart(state)
+    assert series.count == CHART_LIMIT && series.vertices.len() <= 64 && series.high == 100.0
+}
+
+test "profile dashboard toggles details without sampling or changing the time cursor" {
+    let state = new_dashboard(250, .Cpu, false)
+    state.profile = begin_profile(true, 0, "dashboard")
+    update_dashboard(mut state, example_history("2026-01-01T00:00:00Z"))
+    inspect_sample(mut state, 0)
+    let cmds = dash_update(mut state, .ToggleProfile, ui.Cmds.new<DashMsg>())
+    assert state.profile.expanded && state.cursor == .Some(0)
+    for width in [600.0f32, 1080.0f32] {
+        for mode in ["dashboard", "replay"] {
+            state.profile.report.mode = mode.clone()
+            let view = ui.View.empty<DashMsg>(width, 620.0)
+            dash_draw(state, mut view)
+            view.finish_build()
+            assert view.node_count() > 0 && state.points.len() == 1
+        }
+    }
+    let _ = dash_update(mut state, .ToggleProfile, move cmds)
+    assert !state.profile.expanded && state.profile.report.collect.count == 0
+}
