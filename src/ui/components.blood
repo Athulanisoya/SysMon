@@ -39,14 +39,14 @@ priv fn panel(mut v: ui.View<DashMsg>) -> ui.StyleId {
     })
 }
 
-priv fn control(mut v: ui.View<DashMsg>, key: str, title: str, msg: DashMsg) {
+priv fn control(mut v: ui.View<DashMsg>, key: str, title: str, move msg: DashMsg) {
     let style = v.style(ui.Style {
         bg: .Some(color(0x222e40)), hover_bg: .Some(color(0x304157)),
         pressed_bg: .Some(color(0x364d66)), color: .Some(color(INK)),
         font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD },
         pad: ui.Insets.xy(14.0, 7.0), radius: 8.0, border_w: 1.0, border: .Some(color(0x394963)),
     })
-    v.button_styled(key, title, style, msg)
+    v.button_styled(key, title, style, move msg)
 }
 
 priv fn marker(mut v: ui.View<DashMsg>, key: str, ink: ui.Color) {
@@ -68,6 +68,11 @@ priv fn dashboard_header(mut v: ui.View<DashMsg>, state: Dashboard) {
         let brand = caption(mut v, 24.0, INK, true)
         let status = caption(mut v, 13.0, MINT, true)
         v.text("title", "SysMon", brand)
+        if state.explorer.open {
+            control(mut v, "overview", "‹  Overview", .Explore(.Back))
+        } else {
+            control(mut v, "explore", "Processes  ›", .Explore(.Open))
+        }
         v.spacer("space", .Fill, .Hug)
         if state.replay {
             marker(mut v, "replay", color(MINT))
@@ -143,7 +148,7 @@ priv fn cards(mut v: ui.View<DashMsg>, state: Dashboard, width: f32, compact: bo
     }
 }
 
-priv fn timeline_button(mut v: ui.View<DashMsg>, name: str, active: bool, msg: DashMsg) {
+priv fn timeline_button(mut v: ui.View<DashMsg>, name: str, active: bool, move msg: DashMsg) {
     let bg = if active { color(0x19473f) } else { color(0x1c2736) }
     let fg = if active { color(MINT) } else { color(INK) }
     let style = v.style(ui.Style {
@@ -151,7 +156,7 @@ priv fn timeline_button(mut v: ui.View<DashMsg>, name: str, active: bool, msg: D
         font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD }, pad: ui.Insets.xy(11.0, 6.0),
     })
     let key = if msg is .Peak(_) { "peak" } else { name.clone() }
-    v.button_styled(key, name, style, msg)
+    v.button_styled(key, name, style, move msg)
 }
 
 priv fn range_controls(mut v: ui.View<DashMsg>, state: Dashboard) {

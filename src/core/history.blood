@@ -51,9 +51,10 @@ priv fn history_disk(move volume: DiskVolume) -> HistoryDisk {
     disk
 }
 
-// Rendering borrows the frame first. Transfer the owned measurement vectors
-// here afterwards, keeping only the requested process ranks.
-priv fn history_sample(move sample: SystemSample, move utc: str, interval_ms: u64, previous_ns: u64) -> HistorySample {
+// Only the live dashboard needs every process. Its writer applies the
+// configured recording limit before serializing a snapshot.
+priv fn history_sample(move sample: SystemSample, move utc: str, interval_ms: u64, previous_ns: u64,
+    all_processes: bool = false) -> HistorySample {
     let row = HistorySample {
         recorded_utc: utc, interval_ms,
         elapsed_ns: if sample.cpu_at_ns > previous_ns { .Some(sample.cpu_at_ns - previous_ns) } else { .None },
@@ -110,7 +111,7 @@ priv fn history_sample(move sample: SystemSample, move utc: str, interval_ms: u6
         .Ready { rows, top, sort } => {
             row.process_count = .Some(rows.len())
             row.process_sort = .Some(sort)
-            if top < rows.len() { rows.truncate(top) }
+            if !all_processes && top < rows.len() { rows.truncate(top) }
             row.processes = .Some(move rows)
         },
     }

@@ -109,6 +109,11 @@ priv fn process_cells(mut v: ui.View<DashMsg>, c: ProcessColumns, header: bool, 
     if !compact { v.text_box("status", c.status, ui.Sizing.fixed(96.0), h, style) }
 }
 
+priv fn overview_count(state: Dashboard, count: u64) -> u64 {
+    if state.replay || count < state.overview_limit { return count }
+    state.overview_limit
+}
+
 priv fn process_panel(mut v: ui.View<DashMsg>, state: Dashboard, compact: bool) {
     let box = panel(mut v)
     v.col("processes", ui.Box { style: box, gap: 8.0 }) { mut v =>
@@ -118,7 +123,8 @@ priv fn process_panel(mut v: ui.View<DashMsg>, state: Dashboard, compact: bool) 
             let name = if state.replay { "Recorded processes" } else { "Live processes" }
             v.text("title", name, title)
             if state.row is .Some(row) && row.processes is .Some(rows) {
-                v.text("count", "${rows.len()} of ${row.process_count ?? 0}", muted)
+                let count = overview_count(state, rows.len())
+                v.text("count", "$count of ${row.process_count ?? 0}", muted)
                 v.spacer("space", .Fill, .Hug)
                 let key = if state.sort == .Cpu { "CPU" } else { "Memory" }
                 let action = if row.process_sort == .Some(state.sort) { "Sort by" } else { "Next sample" }
@@ -138,11 +144,12 @@ priv fn process_panel(mut v: ui.View<DashMsg>, state: Dashboard, compact: bool) 
                 }
                 let rule = v.style(ui.Style { bg: .Some(color(0x2d384a)) })
                 v.rect("rule", ui.Box { h: ui.Sizing.fixed(1.0), style: rule })
-                for i in 0..rows.len() {
+                for i in 0..overview_count(state, rows.len()) {
                     let fields = process_fields(rows[i])
-                    v.row_ix(i, ui.Box {}) { mut v =>
+                    v.row_ix(rows[i].info.pid.to_u64(), ui.Box {}) { mut v =>
                         process_cells(mut v, fields, false, compact)
                     }
+                    v.on_click(.Explore(.Pick(i)))
                 }
             } else {
                 let reason = if row.issues.contains("processes") { "Process list unavailable" } else { "Process monitoring disabled" }

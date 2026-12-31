@@ -1,0 +1,148 @@
+namespace sysmon
+
+priv const EXPLORER_PAGE: u64 = 12
+
+@derive(Copy)
+priv enum ExplorerAction {
+    Open, Back, Filter(Option<ProcessStatus>), Sort(ProcessColumn), Clear,
+    PreviousPage, NextPage, Pick(u64), Dismiss,
+}
+
+priv struct ProcessSelection {
+    reading: ProcessReading
+    utc: str
+    current: bool = true
+    history: std.VecDeque<CpuSample>
+}
+
+// Monitor one selected identity only. A failed or missing observation is
+// retained as a break in the trace, even if the PID is immediately reused.
+priv fn add_selected_cpu(mut selection: ProcessSelection, at_ns: u64) {
+    if selection.reading.info.times.is_none() { return }
+    if selection.history.back() is .Some(prev) && at_ns <= prev.at_ns { return }
+    let reading: CpuReading = if selection.current && selection.reading.cpu is .Some(value) && valid_usage(value) {
+        .Percent(value)
+    } else { .InvalidInterval }
+    if selection.history.len() >= HISTORY_SIZE { let _ = selection.history.pop_front() }
+    selection.history.push_back(CpuSample { at_ns, reading })
+}
+
+priv struct Explorer {
+    open: bool = false
+    search: ui.TextField = ui.TextField {}
+    filter: Option<ProcessStatus> = .None
+    order: ExplorerOrder = ExplorerOrder {}
+    page: u64 = 0
+    ranks: Vec<ProcessRank> = []
+    selected: Option<ProcessSelection> = .None
+}
+
+priv fn last_process_page(count: u64) -> u64 {
+    if count == 0 { return 0 }
+    (count - 1) / EXPLORER_PAGE
+}
+
+priv fn rebuild_listing(mut view: Explorer, snapshot: Option<HistorySample>) {
+    if view.open && snapshot is .Some(row) && row.processes is .Some(rows) {
+        view.ranks = process_listing(rows, view.search.value, view.filter, view.order)
+    } else { view.ranks.clear() }
+    let last = last_process_page(view.ranks.len())
+    if view.page > last { view.page = last }
+}
+
+// Refresh by PID and creation time. If Windows withheld the timestamp or
+// the selected instance has disappeared, leave the previous reading dated.
+priv fn explorer_snapshot(mut view: Explorer, snapshot: Option<HistorySample>, live: bool = false) {
+    if !view.open { return }
+    if move std.mem.replace(mut view.selected, .None) is .Some(selection) {
+        selection.current = false
+        if snapshot is .Some(row) && row.processes is .Some(rows) {
+            for p in rows {
+                if same_process(selection.reading, p) {
+                    selection.reading = p.clone()
+                    selection.utc = row.recorded_utc.clone()
+                    selection.current = true
+                    break
+                }
+            }
+        }
+        if live && snapshot is .Some(frame) { add_selected_cpu(mut selection, frame.processes_at_ns) }
+        view.selected = .Some(move selection)
+    }
+    rebuild_listing(mut view, snapshot)
+}
+
+priv fn explorer_edit(mut view: Explorer, snapshot: Option<HistorySample>, change: ui.FieldChange) {
+    let revision = view.search.rev
+    let _ = view.search.apply_change(change)
+    if revision != view.search.rev {
+        view.selected = .None
+        view.page = 0
+        rebuild_listing(mut view, snapshot)
+    }
+}
+
+priv fn explorer_action(mut view: Explorer, snapshot: Option<HistorySample>, action: ExplorerAction) {
+    match action {
+        .Open => { view.open = true },
+        .Back => {
+            view.open = false
+            view.search.blur()
+            view.selected = .None
+            view.ranks.clear()
+            return
+        },
+        .Sort(column) => {
+            if view.order.column == column { view.order.descending = !view.order.descending }
+            else { view.order = process_order_for(column) }
+        },
+        .Filter(status) => {
+            view.selected = .None
+            view.filter = status
+        },
+        .Clear => {
+            view.selected = .None
+            view.search.set("")
+            view.filter = .None
+        },
+        .PreviousPage => {
+            if view.page > 0 { view.page -= 1 }
+            return
+        },
+        .NextPage => {
+            if view.page < last_process_page(view.ranks.len()) { view.page += 1 }
+            return
+        },
+        .Pick(index) => {
+            if snapshot is .Some(row) && row.processes is .Some(rows) && index < rows.len() {
+                let selected = ProcessSelection {
+                    reading: rows[index].clone(), utc: row.recorded_utc.clone(),
+                    history: std.VecDeque.with_capacity<CpuSample>(HISTORY_SIZE),
+                }
+                add_selected_cpu(mut selected, row.processes_at_ns)
+                view.selected = .Some(move selected)
+                if !view.open {
+                    // An overview shortcut must reveal the clicked row even
+                    // after a different search, filter or sort in this view.
+                    view.open = true
+                    view.search.set("")
+                    view.filter = .None
+                    rebuild_listing(mut view, snapshot)
+                    for i in 0..view.ranks.len() {
+                        if view.ranks[i].index == index {
+                            view.page = i / EXPLORER_PAGE
+                            break
+                        }
+                    }
+                }
+            }
+            return
+        },
+        .Dismiss => {
+            view.selected = .None
+            return
+        },
+    }
+    view.page = 0
+    rebuild_listing(mut view, snapshot)
+}

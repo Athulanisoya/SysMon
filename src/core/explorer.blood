@@ -1,0 +1,79 @@
+namespace sysmon
+
+// Sorting the explorer must never change the order used by history or alerts.
+@derive(Copy, Eq)
+priv enum ProcessColumn { Name, Pid, Cpu, Ram, WorkingSet, Private, Status }
+
+@derive(Copy)
+priv struct ExplorerOrder {
+    column: ProcessColumn = .Cpu
+    descending: bool = true
+}
+
+priv fn process_order_for(column: ProcessColumn) -> ExplorerOrder {
+    let numeric = column != .Name && column != .Status && column != .Pid
+    ExplorerOrder { column, descending: numeric }
+}
+
+priv enum ProcessSortKey { Text(str), Integer(u64), Percent(f64), Missing }
+
+priv fn process_value(p: ProcessReading, column: ProcessColumn, move name: str) -> ProcessSortKey {
+    match column {
+        .Cpu => if p.cpu is .Some(x) { .Percent(x) } else { .Missing },
+        .Ram => if p.ram is .Some(x) { .Percent(x) } else { .Missing },
+        .WorkingSet => if p.info.memory is .Some(m) { .Integer(m.working_set) } else { .Missing },
+        .Private => if p.info.memory is .Some(m) { .Integer(m.private_bytes) } else { .Missing },
+        .Name => .Text(move name),
+        .Status => .Text(process_status(p.info.status)),
+        .Pid => .Integer(p.info.pid.to_u64()),
+    }
+}
+
+priv struct ProcessRank {
+    index: u64
+    pid: u32
+    key: ProcessSortKey
+}
+
+priv fn compare_rank(a: ProcessRank, b: ProcessRank, order: ExplorerOrder) -> Ordering {
+    // All keys belong to the same column. Missing readings always come
+    // after valid zeroes, regardless of direction.
+    let result: Ordering = match (a.key, b.key) {
+        (.Missing, .Missing) => .Equal,
+        (.Missing, _) => return .Greater,
+        (_, .Missing) => return .Less,
+        (.Text(x), .Text(y)) => std.text.cmp(x, y),
+        (.Integer(x), .Integer(y)) => x.cmp(y),
+        (.Percent(x), .Percent(y)) => {
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        },
+        _ => .Equal,
+    }
+    match result {
+        .Equal => a.pid.cmp(b.pid),
+        .Less => if order.descending { .Greater } else { .Less },
+        .Greater => if order.descending { .Less } else { .Greater },
+    }
+}
+
+priv fn process_listing(rows: [ProcessReading], query: str, filter: Option<ProcessStatus>,
+    order: ExplorerOrder) -> Vec<ProcessRank> {
+    let needle = std.text.lower(query.trim())
+    let ranks = Vec.with_capacity<ProcessRank>(rows.len())
+    for i in 0..rows.len() {
+        let p = rows[i]
+        if filter is .Some(status) && p.info.status != status { continue }
+        let pid = p.info.pid
+        let name = if !needle.is_empty() || order.column == .Name { std.text.lower(p.info.name) } else { "" }
+        if !needle.is_empty() && !name.contains(needle) && !"$pid".contains(needle) { continue }
+        ranks.push(ProcessRank { index: i, pid, key: process_value(p, order.column, move name) })
+    }
+    ranks.sort_by { a, b => compare_rank(a, b, order) }
+    ranks
+}
+
+priv fn same_process(a: ProcessReading, b: ProcessReading) -> bool {
+    if a.info.pid != b.info.pid { return false }
+    if a.info.times is .Some(x) && b.info.times is .Some(y) { return x.created == y.created }
+    false
+}

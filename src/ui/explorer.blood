@@ -1,0 +1,191 @@
+namespace sysmon
+
+priv fn search_change(move change: ui.FieldChange) -> DashMsg { .Search(move change) }
+
+priv fn explorer_search(mut v: ui.View<DashMsg>, view: Explorer, compact: bool) {
+    let style = v.style(ui.Style {
+        bg: .Some(color(0x161e2b)), color: .Some(color(INK)), border: .Some(color(0x394963)),
+        radius: 8.0, border_w: 1.0, font: ui.Font { size_pt: 14.0 },
+    })
+    let width: ui.Sizing = if compact { .Fill } else { ui.Sizing.fixed(300.0) }
+    v.text_field("search", "Search name or PID", view.search, ui.FieldSpec { w: width, style }, search_change)
+    control(mut v, "clear", "Clear", .Explore(.Clear))
+}
+
+priv fn explorer_heading(mut v: ui.View<DashMsg>, state: Dashboard, compact: bool) {
+    let bar = ui.Box { align: .Center, gap: 10.0 }
+    v.row("heading", bar) { mut v =>
+        let title = caption(mut v, 22.0, INK, true)
+        v.text("title", "Process Explorer", title)
+        if state.row is .Some(row) && row.processes is .Some(rows) {
+            let muted = caption(mut v, 13.0, MUTED, false)
+            let count = row.process_count ?? rows.len()
+            let scope = if state.replay { "${rows.len()} of $count recorded" } else { "$count sampled" }
+            v.text("scope", scope, muted)
+        }
+        if !compact {
+            v.spacer("space", .Fill, .Hug)
+            explorer_search(mut v, state.explorer, false)
+        }
+    }
+    if compact {
+        v.row("find", bar) { mut v => explorer_search(mut v, state.explorer, true) }
+    }
+    if state.replay {
+        v.row("recording", bar) { mut v =>
+            let muted = caption(mut v, 13.0, SKY, true)
+            v.text("mode", "Recorded", muted)
+            v.spacer("space", .Fill, .Hug)
+            inspect_controls(mut v, state)
+        }
+    }
+}
+
+priv fn explorer_filters(mut v: ui.View<DashMsg>, view: Explorer, rows: [ProcessReading]) {
+    v.row("filters", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+        timeline_button(mut v, "All  ${rows.len()}", view.filter.is_none(), .Explore(.Filter(.None)))
+        for status in [ProcessStatus.Active, ProcessStatus.Denied, ProcessStatus.Exited, ProcessStatus.Unknown] {
+            let count: u64 = 0
+            for p in rows {
+                if p.info.status == status { count += 1 }
+            }
+            let name = process_status(status)
+            timeline_button(mut v, "$name  $count", view.filter == .Some(status), .Explore(.Filter(.Some(status))))
+        }
+    }
+}
+
+priv fn column_width(column: ProcessColumn) -> ui.Sizing {
+    match column {
+        .Name => .Fill,
+        .Pid => ui.Sizing.fixed(65.0),
+        .Cpu | .Ram => ui.Sizing.fixed(66.0),
+        .WorkingSet => ui.Sizing.fixed(105.0),
+        .Private => ui.Sizing.fixed(97.0),
+        .Status => ui.Sizing.fixed(83.0),
+    }
+}
+
+priv fn sort_heading(mut v: ui.View<DashMsg>, order: ExplorerOrder, column: ProcessColumn, title: str) {
+    let selected = order.column == column
+    let text = if !selected { title.clone() } else if order.descending { "$title ↓" } else { "$title ↑" }
+    let style = v.style(ui.Style {
+        bg: .Some(color(0x161e2b)), hover_bg: .Some(color(0x263649)),
+        color: .Some(color(if selected { MINT } else { MUTED })),
+        font: ui.Font { size_pt: 12.5, face: ui.FACE_SEMIBOLD, align: .Left },
+        pad: ui.Insets.all(0.0), radius: 5.0,
+    })
+    v.button_box(title, text, column_width(column), ui.Sizing.fixed(29.0), style, .Explore(.Sort(column)))
+}
+
+priv fn table_head(mut v: ui.View<DashMsg>, order: ExplorerOrder, compact: bool) {
+    v.row("columns", ui.Box { pad: ui.Insets.xy(10.0, 0.0), align: .Center }) { mut v =>
+        sort_heading(mut v, order, .Name, "Name")
+        sort_heading(mut v, order, .Pid, "PID")
+        sort_heading(mut v, order, .Cpu, "CPU")
+        if !compact { sort_heading(mut v, order, .Ram, "RAM") }
+        sort_heading(mut v, order, .WorkingSet, "Working set")
+        if !compact { sort_heading(mut v, order, .Private, "Private") }
+        sort_heading(mut v, order, .Status, "Status")
+    }
+}
+
+priv fn memory_label(mib: str) -> str {
+    if mib == "N/A" { return "N/A" }
+    "$mib MiB"
+}
+
+priv fn status_ink(status: ProcessStatus) -> u32 {
+    match status {
+        .Active => MINT,
+        .Denied => GOLD,
+        .Exited => LILAC,
+        .Unknown => MUTED,
+    }
+}
+
+priv fn explorer_row(mut v: ui.View<DashMsg>, p: ProcessReading, rank: ProcessRank,
+    selected: bool, compact: bool, room: u64) {
+    let style = v.style(ui.Style {
+        bg: .Some(color(if selected { 0x1a383b } else { 0x161e2b })),
+        hover_bg: .Some(color(0x263749)), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0),
+    })
+    let fields = process_fields(p)
+    v.row_ix(rank.pid.to_u64(), ui.Box { h: ui.Sizing.fixed(37.0), align: .Center, style }) { mut v =>
+        let normal = caption(mut v, 13.0, INK, false)
+        let muted = caption(mut v, 13.0, MUTED, false)
+        let cpu = caption(mut v, 13.0, SKY, true)
+        let status = caption(mut v, 12.5, status_ink(p.info.status), true)
+        let h = ui.Sizing.fixed(20.0)
+        v.text_box("name", fit_label(fields.name, room), .Fill, h, normal)
+        v.text_box("pid", fields.pid, column_width(.Pid), h, muted)
+        v.text_box("cpu", fields.cpu, column_width(.Cpu), h, cpu)
+        if !compact { v.text_box("ram", fields.ram, column_width(.Ram), h, normal) }
+        v.text_box("ws", memory_label(fields.ws), column_width(.WorkingSet), h, normal)
+        if !compact { v.text_box("private", memory_label(fields.private_size), column_width(.Private), h, normal) }
+        v.text_box("status", fields.status, column_width(.Status), h, status)
+    }
+    v.on_click(.Explore(.Pick(rank.index)))
+}
+
+priv fn explorer_table(mut v: ui.View<DashMsg>, view: Explorer, rows: [ProcessReading], compact: bool, width: f32) {
+    let box = panel(mut v)
+    let count = view.ranks.len()
+    let start = view.page * EXPLORER_PAGE
+    let end = if start + EXPLORER_PAGE < count { start + EXPLORER_PAGE } else { count }
+    let other: f32 = if compact { 375.0 } else { 538.0 }
+    let room = if width > other + 80.0 { ((width - other) / 7.6).to_u64() } else { 10 }
+    v.col("table", ui.Box { style: box, pad: ui.Insets.all(11.0), gap: 7.0 }) { mut v =>
+        let muted = caption(mut v, 13.0, MUTED, false)
+        v.row("pagination", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            let range = if count == 0 { "No matches" } else { "${start + 1}–$end of $count" }
+            v.text("range", range, muted)
+            v.spacer("space", .Fill, .Hug)
+            if view.page > 0 { timeline_button(mut v, "‹ Prev", false, .Explore(.PreviousPage)) }
+            v.text("page", "Page ${view.page + 1} / ${last_process_page(count) + 1}", muted)
+            if end < count { timeline_button(mut v, "Next ›", false, .Explore(.NextPage)) }
+        }
+        table_head(mut v, view.order, compact)
+        let rule = v.style(ui.Style { bg: .Some(color(0x2d384a)) })
+        v.rect("rule", ui.Box { h: ui.Sizing.fixed(1.0), style: rule })
+        v.col("rows", ui.Box {}) { mut v =>
+            if count == 0 {
+                let label = if rows.is_empty() { "No processes in this sample." } else { "Try another name, PID or status, or select Clear." }
+                v.text("empty", label, muted)
+            }
+            for i in start..end {
+                let rank = view.ranks[i]
+                let selected = view.selected is .Some(s) && s.current && s.reading.info.pid == rank.pid
+                explorer_row(mut v, rows[rank.index], rank, selected, compact, room)
+            }
+        }
+    }
+}
+
+priv fn draw_explorer(mut v: ui.View<DashMsg>, state: Dashboard, compact: bool) {
+    let width = v.width()
+    let stacked = width < 1030.0
+    let table_width = if stacked { width - (if compact { 28.0 } else { 48.0 }) } else { width - 362.0 }
+    v.scroll("explorer", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+        explorer_heading(mut v, state, compact)
+        if state.row is .Some(row) && row.processes is .Some(rows) {
+            explorer_filters(mut v, state.explorer, rows)
+            if stacked {
+                process_details(mut v, state.explorer, row, rows, true)
+                explorer_table(mut v, state.explorer, rows, compact, table_width)
+            } else {
+                v.row("results", ui.Box { gap: 14.0 }) { mut v =>
+                    explorer_table(mut v, state.explorer, rows, false, table_width)
+                    process_details(mut v, state.explorer, row, rows, false)
+                }
+            }
+        } else {
+            let muted = caption(mut v, 14.0, MUTED, false)
+            let label = if state.row is .None { "Measuring the first interval…" }
+                else if state.row is .Some(r) && r.issues.contains("processes") { "Process snapshot unavailable." }
+                else if state.replay { "This sample has no recorded process list." }
+                else { "Process monitoring is disabled. Start with --top greater than zero." }
+            v.text("empty", label, muted)
+        }
+    }
+}

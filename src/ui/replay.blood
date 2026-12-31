@@ -24,6 +24,7 @@ priv fn load_replay_page(mut state: Dashboard, db: u64, ceiling: i64, page_size:
     let .Some(first) = state.points.front() else {
         fail HistoryError { operation: "No recorded samples on this page" }
     }
+    explorer_snapshot(mut state.explorer, state.row)
     state.older = first.id > sqlite_scalar(db, c"SELECT min(id) FROM samples")?
 }
 
@@ -36,10 +37,11 @@ priv fn sync_replay(mut state: Dashboard, db: u64) -> bool
     let row = history_by_id(db, point.id)?
     state.shown_id = point.id
     state.row = .Some(move row)
+    explorer_snapshot(mut state.explorer, state.row)
     true
 }
 
-priv fn replay_dashboard(path: str) needs { WindowsSqlite, std.Unsafe, ui.WindowHost }
+priv fn replay_dashboard(path: str, explorer: bool) needs { WindowsSqlite, std.Unsafe, ui.WindowHost }
     fails { DashboardError, HistoryError } {
     let db = sqlite_open(path, true)?
     defer sqlite_close(db)
@@ -47,6 +49,7 @@ priv fn replay_dashboard(path: str) needs { WindowsSqlite, std.Unsafe, ui.Window
     let ceiling = sqlite_scalar(db, c"SELECT coalesce(max(id), 0) FROM samples")?
     let state = new_dashboard(1000, .Cpu, false)
     state.replay = true
+    state.explorer.open = explorer
     state.range_ms = 0
     load_replay_page(mut state, db, ceiling, CHART_LIMIT)?
     let host = open_dashboard(true)?

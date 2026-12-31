@@ -40,6 +40,8 @@ priv struct Dashboard {
     page: u64 = 0
     older: bool = false
     shown_id: i64 = 0
+    overview_limit: u64 = 5
+    explorer: Explorer = Explorer {}
 }
 
 priv fn new_dashboard(ms: u64, sort: ProcessSort, recording: bool) -> Dashboard {
@@ -143,4 +145,5 @@ priv fn update_dashboard(mut state: Dashboard, move row: HistorySample) {
     let stamp = std.time.parse_rfc3339(row.recorded_utc) ?? std.time.Timestamp { ns: 0 }
     append_point(mut state, chart_point(row, 0, stamp.ns / 1_000_000), row.interval_ms)
     state.row = .Some(move row)
+    explorer_snapshot(mut state.explorer, state.row, true)
 }

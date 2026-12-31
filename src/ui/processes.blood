@@ -1,14 +1,5 @@
 namespace sysmon
 
-priv fn process_status(status: ProcessStatus) -> str {
-    match status {
-        .Active => "Active",
-        .Exited => "Exited",
-        .Denied => "Denied",
-        .Unknown => "Unknown",
-    }
-}
-
 priv fn process_percent(value: Option<f64>) -> str {
     if value is .Some(percent) { return percentage(percent) }
     "N/A"

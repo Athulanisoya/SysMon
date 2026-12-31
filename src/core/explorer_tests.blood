@@ -1,0 +1,77 @@
+namespace sysmon
+
+test "explorer combines Unicode name and PID substring searches with status filters" {
+    let first = example_process(136)
+    first.info.name = "RÉSUMÉ-雪.exe"
+    let second = example_process(42)
+    second.info.name = "Tools.exe"
+    second.info.status = .Denied
+    let rows: Vec<ProcessReading> = [move first, move second]
+    let by_name = process_listing(rows, "  résumé-雪  ", .None, ExplorerOrder {})
+    assert by_name.len() == 1 && by_name[0].pid == 136
+    let by_pid = process_listing(rows, "36", .Some(.Active), ExplorerOrder {})
+    assert by_pid.len() == 1 && by_pid[0].index == 0
+    assert process_listing(rows, "tools", .Some(.Active), ExplorerOrder {}).is_empty()
+    let denied = process_listing(rows, "EXE", .Some(.Denied), ExplorerOrder {})
+    assert denied.len() == 1 && denied[0].pid == 42
+    assert process_listing(rows, "", .None, ExplorerOrder {}).len() == 2
+}
+
+test "explorer columns sort by raw values and keep unknown readings last in both directions" {
+    let first = example_process(9)
+    first.info.name = "alpha.exe"
+    first.cpu = .Some(0.0)
+    first.ram = .Some(0.1)
+    first.info.memory = .Some(ProcessMemory { working_set: std.u64.MAX, private_bytes: 10 })
+    let second = example_process(8)
+    second.info.name = "Beta.exe"
+    second.cpu = .Some(0.01)
+    second.ram = .Some(1.1)
+    second.info.memory = .Some(ProcessMemory { working_set: std.u64.MAX - 1, private_bytes: 20 })
+    let denied = example_process(1)
+    denied.info.memory = .None
+    denied.info.status = .Denied
+    denied.cpu = .None
+    denied.ram = .None
+    let rows: Vec<ProcessReading> = [move first, move second, move denied]
+    for column in [ProcessColumn.Cpu, ProcessColumn.Ram, ProcessColumn.WorkingSet, ProcessColumn.Private] {
+        let order = process_order_for(column)
+        let desc = process_listing(rows, "", .None, order)
+        order.descending = false
+        let asc = process_listing(rows, "", .None, order)
+        assert desc[2].pid == 1 && asc[2].pid == 1
+        assert desc[0].pid == (if column == .WorkingSet { 9 } else { 8 })
+        assert asc[0].pid == desc[1].pid
+    }
+    assert process_listing(rows, "", .None, process_order_for(.Name))[0].pid == 9
+    assert process_listing(rows, "", .None, process_order_for(.Pid))[0].pid == 1
+    assert process_listing(rows, "", .None, process_order_for(.Status))[2].pid == 1
+    assert rows[0].info.pid == 9 && rows[1].info.pid == 8
+}
+
+test "explorer ordering preserves every process and resolves ties by PID" (seed: u64, mut t: std.Tape) {
+    let count = t.uint_span(1, 75)
+    let rows: Vec<ProcessReading> = []
+    for i in 0..count {
+        let row = example_process((count - i).to_u32())
+        let level = t.uint_span(0, 8)
+        row.cpu = if level == 8 { .None } else { .Some(level.to_f64()) }
+        rows.push(move row)
+    }
+    let desc = t.uint_span(0, 1) == 1
+    let ranks = process_listing(rows, "", .None, ExplorerOrder { descending: desc })
+    assert ranks.len() == count
+    for i in 0..count {
+        let a = ranks[i]
+        assert a.pid == rows[a.index].info.pid
+        if i == 0 { continue }
+        let b = ranks[i - 1]
+        let before = rows[b.index].cpu
+        let after = rows[a.index].cpu
+        if before == after { assert b.pid < a.pid }
+        else if after is .Some(y) {
+            assert before.is_some()
+            if before is .Some(x) { assert (if desc { x > y } else { x < y }) }
+        }
+    }
+}

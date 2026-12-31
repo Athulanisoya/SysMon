@@ -22,6 +22,15 @@ priv enum ProcessStatus {
     Unknown
 }
 
+priv fn process_status(status: ProcessStatus) -> str {
+    match status {
+        .Active => "Active",
+        .Exited => "Exited",
+        .Denied => "Denied",
+        .Unknown => "Unknown",
+    }
+}
+
 @derive(std.Json)
 priv struct ProcessInfo {
     pid: u32

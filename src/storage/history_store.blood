@@ -68,6 +68,20 @@ priv fn save_history(writer: HistoryWriter, row: HistorySample) needs { WindowsS
     sqlite_exec(writer.db, c"COMMIT")?
 }
 
+// The explorer owns all live rows. Copy just the requested prefix when
+// recording, borrowing it for one write and restoring the full list after.
+priv fn save_dashboard_sample(writer: HistoryWriter, mut row: HistorySample, top: u64)
+    needs { WindowsSqlite } fails { HistoryError } {
+    if row.processes is .Some(rows) && top < rows.len() {
+        let prefix = rows.slice(0, top)
+        let full = std.mem.replace(mut row.processes, .Some(move prefix))
+        defer { row.processes = move full }
+        save_history(writer, row)?
+    } else {
+        save_history(writer, row)?
+    }
+}
+
 priv fn stored_sample(statement: u64) -> HistorySample needs { WindowsSqlite, std.Unsafe } fails { HistoryError } {
     let text = sqlite_payload(statement)?
     std.json.decode<HistorySample>(text) ?? { fail HistoryError { operation: "Invalid stored sample" } }

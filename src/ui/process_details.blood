@@ -1,0 +1,141 @@
+namespace sysmon
+
+// GetProcessTimes returns creation as an absolute Windows FILETIME. Kernel
+// and user values use the same 100 ns tick but represent durations.
+priv fn process_started(created: u64) -> str {
+    let epoch: u64 = 116_444_736_000_000_000
+    if created < epoch || created - epoch > std.i64.MAX.to_u64() / 100 { return "N/A" }
+    let stamp = std.time.Timestamp { ns: (created - epoch).to_i64() * 100 }
+    let utc = std.time.format_rfc3339(stamp)
+    "${utc[..10]}  ${utc[11..19]} UTC"
+}
+
+priv fn process_seconds(ticks: u64) -> str {
+    "${std.text.fmt_f64_fixed(ticks.to_f64() / 10_000_000.0, 2)} s"
+}
+
+priv fn detail_pair(mut v: ui.View<DashMsg>, key: str, value: str, rgb: u32) {
+    let label = caption(mut v, 13.0, MUTED, false)
+    let data = caption(mut v, 13.0, rgb, true)
+    v.row(key, ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("key", key, label)
+        v.text("value", value, data)
+    }
+}
+
+priv fn detail_meter(mut v: ui.View<DashMsg>, label: str, value: Option<f64>, rgb: u32, width: f32) {
+    v.col(label, ui.Box { gap: 5.0 }) { mut v =>
+        detail_pair(mut v, label, process_percent(value), rgb)
+        v.canvas_static("bar", ui.Size.new(width, 6.0)) { mut c =>
+            stroke(mut c, 2.0, 3.0, width - 2.0, 3.0, 5.0, color(0x324054))
+            if value is .Some(p) && valid_usage(p) && p > 0.0 {
+                stroke(mut c, 2.0, 3.0, 2.0 + (width - 4.0) * (p / 100.0).to_f32(), 3.0, 5.0, color(rgb))
+            }
+        }
+    }
+}
+
+priv fn reading_details(mut v: ui.View<DashMsg>, p: ProcessReading, current: bool, utc: str,
+    row: HistorySample, width: f32) {
+    let title = caption(mut v, 17.0, INK, true)
+    let muted = caption(mut v, 12.5, MUTED, false)
+    let fields = process_fields(p)
+    v.text_box("image", fields.name, .Fill, .Hug, title)
+    detail_pair(mut v, "PID  ${fields.pid}", fields.status, status_ink(p.info.status))
+    let rule = v.style(ui.Style { bg: .Some(color(0x2d384a)) })
+    v.rect("line", ui.Box { h: ui.Sizing.fixed(1.0), style: rule })
+    detail_meter(mut v, "CPU", p.cpu, SKY, width)
+    detail_meter(mut v, "Physical RAM", p.ram, LILAC, width)
+    detail_pair(mut v, "Working set", memory_label(fields.ws), INK)
+    detail_pair(mut v, "Private bytes", memory_label(fields.private_size), INK)
+    v.rect("times", ui.Box { h: ui.Sizing.fixed(1.0), style: rule })
+    if p.info.times is .Some(t) {
+        detail_pair(mut v, "Kernel CPU time", process_seconds(t.kernel), INK)
+        detail_pair(mut v, "User CPU time", process_seconds(t.user), INK)
+        v.col("creation", ui.Box { gap: 4.0 }) { mut v =>
+            v.text("label", "Started", muted)
+            let time = caption(mut v, 13.0, INK, true)
+            v.text("time", process_started(t.created), time)
+        }
+        if current {
+            for i in 0..row.alerts.len() {
+                let a = row.alerts[i]
+                if (a.key.metric == .ProcessCpu || a.key.metric == .ProcessMemory)
+                    && a.key.id == p.info.pid.to_u64() && a.key.instance == t.created {
+                    let warn = caption(mut v, 12.0, GOLD, true)
+                    let metric = if a.key.metric == .ProcessCpu { "CPU" } else { "RAM" }
+                    let level = match a.status {
+                        .Raised => "Raised", .Active => "Active", .Recovered => "Recovered", .Unavailable => "Unavailable",
+                    }
+                    v.text("alert-$i", "$metric alert    $level    ${a.threshold}% limit", warn)
+                }
+            }
+        }
+    } else {
+        v.text_box("no-times", "Start time and CPU times unavailable.", .Fill, .Hug, muted)
+    }
+    if !current {
+        let warn = caption(mut v, 12.5, GOLD, true)
+        let reason = if p.info.times.is_none() { "Snapshot only · identity unavailable" } else { "Absent from the current sample" }
+        v.text_box("stale", reason, .Fill, .Hug, warn)
+        v.text_box("captured", utc, .Fill, .Hug, muted)
+    }
+}
+
+priv fn selected_series(history: std.VecDeque<CpuSample>, start: u64) -> Series {
+    let data = Series {}
+    let run: u64 = 0
+    for i in 0..history.len() {
+        if history.get(i) is .Some(p) && p.reading is .Percent(value) {
+            data.vertices.push(Vertex { offset: p.at_ns - start, value, run })
+            if value > data.high { data.high = value }
+            if i + 1 == history.len() { data.selected = .Some(value) }
+        } else { run += 1 }
+    }
+    data
+}
+
+priv fn selected_graph(mut v: ui.View<DashMsg>, history: std.VecDeque<CpuSample>, width: f32) {
+    if history.len() < 2 { return }
+    let .Some(first) = history.front() else { return }
+    let .Some(last) = history.back() else { return }
+    let data = selected_series(history, first.at_ns)
+    if data.vertices.is_empty() { return }
+    let top = if data.high > 1.0 { data.high } else { 1.0 }
+    let size = ui.Size.new(width, 65.0)
+    let span = last.at_ns - first.at_ns
+    let area = PlotArea { size, scale: ChartScale { top }, span, cursor: span }
+    v.col("trend", ui.Box { gap: 6.0 }) { mut v =>
+        detail_pair(mut v, "CPU · ${history.len()} samples", "0 – ${percentage(top)}", SKY)
+        v.canvas_static("trace", size) { mut c =>
+            chart_grid(mut c, size, 2)
+            plot_series(mut c, data, area, color(SKY), true)
+        }
+    }
+}
+
+priv fn process_details(mut v: ui.View<DashMsg>, view: Explorer, row: HistorySample,
+    rows: [ProcessReading], stacked: bool) {
+    let box = panel(mut v)
+    let w: ui.Sizing = if stacked { .Fill } else { ui.Sizing.fixed(300.0) }
+    let meter_width = if stacked { v.width() - (if v.width() < 900.0 { 64.0 } else { 84.0 }) } else { 264.0 }
+    v.col("details", ui.Box { style: box, w, gap: 13.0 }) { mut v =>
+        let muted = caption(mut v, 13.0, MUTED, false)
+        if view.selected is .Some(selection) {
+            v.row("heading", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                let label = if selection.current { "Selected process" } else { "Last seen" }
+                v.text("title", label, muted)
+                timeline_button(mut v, "Dismiss", false, .Explore(.Dismiss))
+            }
+            reading_details(mut v, selection.reading, selection.current, selection.utc, row, meter_width)
+            selected_graph(mut v, selection.history, meter_width)
+        } else if !stacked && !view.ranks.is_empty() {
+            v.text("title", "First result on this page", muted)
+            let first = view.ranks[view.page * EXPLORER_PAGE]
+            reading_details(mut v, rows[first.index], true, row.recorded_utc, row, meter_width)
+            v.text_box("hint", "Select a row to follow that process.", .Fill, .Hug, muted)
+        } else {
+            v.text("hint", "Select a process to view its details.", muted)
+        }
+    }
+}
