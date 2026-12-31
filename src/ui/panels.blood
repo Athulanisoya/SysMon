@@ -1,0 +1,130 @@
+namespace sysmon
+
+priv fn usage_panel(mut v: ui.View<DashMsg>, state: Dashboard, width: f32, extra: f32) {
+    let box = panel(mut v)
+    let metric = state.selected
+    let heading = match metric {
+        .Cpu => "CPU utilization",
+        .Memory => "Memory in use",
+        .Gpu => "Busiest GPU",
+        .Disk => "Fullest disk",
+    }
+    v.col("usage", ui.Box { style: box, gap: 8.0 }) { mut v =>
+        let title = caption(mut v, 16.0, INK, true)
+        let small = caption(mut v, 12.0, MUTED, false)
+        v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            marker(mut v, "color", metric_color(metric))
+            v.text("title", heading, title)
+            v.spacer("space", .Fill, .Hug)
+            v.text("scale", "0 – 100%", small)
+        }
+        usage_graph(mut v, state, ui.Size.new(width - 36.0, 166.0 + extra))
+        v.row("legend", ui.Box { justify: .SpaceBetween }) { mut v =>
+            v.text("samples", "${state.points.len()} of $HISTORY_SIZE samples", small)
+            v.text("now", "Now", small)
+        }
+    }
+}
+
+priv fn rate_line(mut v: ui.View<DashMsg>, label: str, rgb: u32, value: Option<f64>) {
+    let speed = if value is .Some(rate) { "${network_size(rate)}/s" } else { "N/A" }
+    let name = caption(mut v, 13.0, MUTED, false)
+    let number = caption(mut v, 14.0, INK, true)
+    v.row(label, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        marker(mut v, "color", color(rgb))
+        v.text("name", label, name)
+        v.spacer("space", .Fill, .Hug)
+        v.text("rate", speed, number)
+    }
+}
+
+priv fn network_panel(mut v: ui.View<DashMsg>, state: Dashboard, width: f32, extra: f32) {
+    let box = panel(mut v)
+    let rates: Option<TransferRates> = if state.points.back() is .Some(point) { point.network } else { .None }
+    v.col("network", ui.Box { w: ui.Sizing.fixed(width), style: box, gap: 8.0 }) { mut v =>
+        let title = caption(mut v, 16.0, INK, true)
+        v.text("title", "Network activity", title)
+        network_graph(mut v, state, ui.Size.new(width - 36.0, 136.5 + extra))
+        rate_line(mut v, "Download", MINT, if rates is .Some(r) { .Some(r.download) } else { .None })
+        rate_line(mut v, "Upload", LILAC, if rates is .Some(r) { .Some(r.upload) } else { .None })
+    }
+}
+
+priv fn dashboard_charts(mut v: ui.View<DashMsg>, state: Dashboard, width: f32, compact: bool, extra: f32) {
+    if compact {
+        usage_panel(mut v, state, width, 0.0)
+        network_panel(mut v, state, width, 0.0)
+    } else {
+        let sidebar = width * 0.32
+        v.row("charts", ui.Box { gap: 14.0 }) { mut v =>
+            usage_panel(mut v, state, width - sidebar - 14.0, extra)
+            network_panel(mut v, state, sidebar, extra)
+        }
+    }
+}
+
+priv fn process_cells(mut v: ui.View<DashMsg>, c: ProcessColumns, header: bool, compact: bool) {
+    let style = if header { caption(mut v, 12.0, MUTED, true) } else { caption(mut v, 13.5, INK, false) }
+    let cpu_ink = if header { style } else { caption(mut v, 13.5, MINT, true) }
+    let h = ui.Sizing.fixed(20.0)
+    let name = fit_label(c.name, if compact { 24 } else { 38 })
+    let ws = if header || c.ws == "N/A" { c.ws.clone() } else { "${c.ws} MiB" }
+    v.text_box("name", name, .Fill, h, style)
+    v.text_box("pid", c.pid, ui.Sizing.fixed(80.0), h, style)
+    v.text_box("cpu", c.cpu, ui.Sizing.fixed(80.0), h, cpu_ink)
+    if !compact { v.text_box("ram", c.ram, ui.Sizing.fixed(100.0), h, style) }
+    v.text_box("ws", ws, ui.Sizing.fixed(120.0), h, style)
+    if !compact { v.text_box("status", c.status, ui.Sizing.fixed(96.0), h, style) }
+}
+
+priv fn process_panel(mut v: ui.View<DashMsg>, state: Dashboard, compact: bool) {
+    let box = panel(mut v)
+    v.col("processes", ui.Box { style: box, gap: 8.0 }) { mut v =>
+        let title = caption(mut v, 16.0, INK, true)
+        let muted = caption(mut v, 13.0, MUTED, false)
+        v.row("heading", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text("title", "Processes", title)
+            if state.row is .Some(row) && row.processes is .Some(rows) {
+                v.text("count", "${rows.len()} of ${row.process_count ?? 0}", muted)
+                v.spacer("space", .Fill, .Hug)
+                let key = if state.sort == .Cpu { "CPU" } else { "Memory" }
+                let action = if row.process_sort == .Some(state.sort) { "Sort by" } else { "Next sample" }
+                control(mut v, "sort", "$action   $key", .Sort)
+            }
+        }
+        if state.row is .Some(row) {
+            if row.processes is .Some(rows) {
+                v.row("columns", ui.Box {}) { mut v =>
+                    process_cells(mut v, ProcessColumns {
+                        name: "Name", pid: "PID", cpu: "CPU", ram: "RAM",
+                        ws: "Working set", private_size: "", status: "Status",
+                    }, true, compact)
+                }
+                let rule = v.style(ui.Style { bg: .Some(color(0x2d384a)) })
+                v.rect("rule", ui.Box { h: ui.Sizing.fixed(1.0), style: rule })
+                for i in 0..rows.len() {
+                    let fields = process_fields(rows[i])
+                    v.row_ix(i, ui.Box {}) { mut v =>
+                        process_cells(mut v, fields, false, compact)
+                    }
+                }
+            } else {
+                let reason = if row.issues.contains("processes") { "Process list unavailable" } else { "Process monitoring disabled" }
+                v.text("empty", reason, muted)
+            }
+        } else {
+            v.text("starting", "Measuring the first interval…", muted)
+        }
+    }
+}
+
+priv fn dashboard_alerts(mut v: ui.View<DashMsg>, row: HistorySample, compact: bool) {
+    if row.alerts.is_empty() { return }
+    let style = v.style(ui.Style { bg: .Some(color(0x352b23)), radius: 10.0, pad: ui.Insets.xy(16.0, 10.0) })
+    let label = caption(mut v, 13.0, GOLD, true)
+    v.col("alerts", ui.Box { style, gap: 5.0 }) { mut v =>
+        for i in 0..row.alerts.len() {
+            v.text("alert-$i", alert_line(row.alerts[i], if compact { 58 } else { 90 }), label)
+        }
+    }
+}

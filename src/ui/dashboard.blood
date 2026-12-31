@@ -1,0 +1,89 @@
+namespace sysmon
+
+@derive(Copy)
+priv struct DashboardError {}
+
+@derive(Copy, Eq)
+priv enum DashMsg { Select(ChartMetric), Refresh, Sort, Close }
+
+priv fn dash_update(mut state: Dashboard, move msg: DashMsg, move cmds: ui.Cmds<DashMsg>) -> ui.Cmds<DashMsg> {
+    match msg {
+        .Select(metric) => { state.selected = metric },
+        .Refresh => { state.interval_ms = next_refresh(state.interval_ms, state.initial_ms) },
+        .Sort => { state.sort = if state.sort == .Cpu { .Memory } else { .Cpu } },
+        .Close => cmds.quit(),
+    }
+    move cmds
+}
+
+priv fn dash_draw(state: Dashboard, mut v: ui.View<DashMsg>) {
+    v.key(.Escape, ui.Mods {}, .Close)
+    let width = v.width()
+    let height = v.height()
+    let compact = width < 900.0
+    let margin: f32 = if compact { 14.0 } else { 24.0 }
+    let inside = width - margin * 2.0
+    let extra = if height > 760.0 { (height - 760.0) * 0.6 } else { 0.0 }
+    let style = v.style(ui.Style { bg: .Some(color(0x0d131d)), pad: ui.Insets.xy(margin, 18.0) })
+    v.col("root", ui.Box { h: .Fill, style, gap: 18.0 }) { mut v =>
+        dashboard_header(mut v, state)
+        v.scroll("body", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+            cards(mut v, state, inside, compact)
+            if state.row is .Some(row) { dashboard_alerts(mut v, row, compact) }
+            dashboard_charts(mut v, state, inside, compact, extra)
+            process_panel(mut v, state, compact)
+        }
+    }
+}
+
+priv fn paint_dashboard(mut window: ui.Window, mut scene: ui.Scene<DashMsg>, state: Dashboard)
+    needs { ui.WindowHost } {
+    let kind = scene.step_host_with(state, mut window, dash_draw)
+    if !(kind is .Idle) || window.has_pending_submit() {
+        let _ = window.present(mut scene, kind, scene.wants_frame())
+    }
+}
+
+// The host owns the event wait. Always drain input, even when a slow collector
+// has already used the interval. Only the outer loop may take a new sample.
+priv fn run_dashboard(options: Options, writer: Option<HistoryWriter>, start_ns: u64,
+    mut sampler: CpuSampler, mut logical: CoreSampler, mut baseline: NetworkBaseline,
+    mut graphics: GpuSampler, mut processes: ProcessSampler, mut alarms: AlertMonitor)
+    needs { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses,
+        WindowsGpu, WindowsGpuCounters, WindowsSqlite, ui.WindowHost, std.Unsafe, std.sys.Clock, std.sys.Stdio }
+    fails { HistoryError, DashboardError } {
+    let window = ui.Window.open(1080.0, 760.0, "SysMon", .Dark, .Standard {})
+    if !window.is_open() { fail DashboardError {} }
+    defer window.close()
+    let _ = window.set_min_size(600.0, 420.0)
+    let scene = ui.Scene.open<DashMsg>(160, 1080.0, 760.0)
+    let state = new_dashboard(options.interval_ms, processes.sort, writer.is_some())
+    let empty = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    let events = std.buf.filled<ui.engine.HostEvent>(32, empty)
+    let measured_at = start_ns
+    paint_dashboard(mut window, mut scene, state)
+    for _ in 0..(options.count ?? std.u64.MAX) {
+        loop {
+            let wait = dashboard_wait(measured_at, std.sys.Clock.now(), state.interval_ms)
+            let open = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
+                window.poll_inputs_with(wait, mut into, mut scene, mut state, ui.OutlineText {}, dash_draw, dash_update)
+            }
+            if !open { return }
+            if dashboard_wait(measured_at, std.sys.Clock.now(), state.interval_ms) == 0 { break }
+            paint_dashboard(mut window, mut scene, state)
+        }
+        processes.sort = state.sort
+        let sample = sample_system(mut sampler, mut logical, mut baseline, mut graphics, mut processes)
+        sample.alerts = evaluate_alerts(mut alarms, sample)
+        let utc = std.time.format_rfc3339(std.sys.Clock.wall())
+        report_alerts(sample.alerts, utc)
+        let previous_ns = measured_at
+        measured_at = sample.cpu_at_ns
+        let row = history_sample(move sample, move utc, state.interval_ms, previous_ns)
+        if writer is .Some(store) { save_history(store, row)? }
+        update_dashboard(mut state, move row)
+        scene.invalidate()
+        paint_dashboard(mut window, mut scene, state)
+    }
+}

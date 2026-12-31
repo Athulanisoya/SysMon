@@ -44,7 +44,7 @@ priv fn process_columns(c: ProcessColumns) -> str {
     line
 }
 
-priv fn process_line(row: ProcessReading, live: bool) -> str {
+priv fn process_fields(row: ProcessReading) -> ProcessColumns {
     let pid = row.info.pid
     let name = std.text.escape_term_hazards(row.info.name)
     let cpu = process_percent(row.cpu)
@@ -54,15 +54,18 @@ priv fn process_line(row: ProcessReading, live: bool) -> str {
         .Some(data) => (process_mib(data.working_set), process_mib(data.private_bytes)),
         .None => ("N/A", "N/A"),
     }
-    if live {
-        return process_columns(ProcessColumns { pid: "$pid", cpu, ram, ws, private_size, status, name })
-    }
+    ProcessColumns { pid: "$pid", cpu, ram, ws, private_size, status, name }
+}
+
+priv fn process_line(row: ProcessReading, live: bool) -> str {
+    let c = process_fields(row)
+    if live { return process_columns(c) }
     let sizes = if row.info.memory.is_some() {
-        "WS $ws MiB  Private $private_size MiB"
+        "WS ${c.ws} MiB  Private ${c.private_size} MiB"
     } else {
         "WS N/A  Private N/A"
     }
-    "PID $pid  $name  CPU $cpu  RAM $ram  $sizes  $status"
+    "PID ${c.pid}  ${c.name}  CPU ${c.cpu}  RAM ${c.ram}  $sizes  ${c.status}"
 }
 
 priv fn append_processes(mut lines: Vec<str>, report: ProcessReport, screen: Screen) {

@@ -1,0 +1,92 @@
+namespace sysmon
+
+// Sample-indexed spacing keeps missing values visible and stays honest when
+// the refresh interval changes. Each continuous pair costs two triangles.
+priv fn graph_x(index: u64, count: u64, width: f32) -> f32 {
+    if count <= 1 { return width - 4.0 }
+    4.0 + (width - 8.0) * index.to_f32() / (count - 1).to_f32()
+}
+
+priv fn graph_y(value: f64, ceiling: f64, height: f32) -> f32 {
+    height - 4.0 - (height - 8.0) * (value / ceiling).to_f32()
+}
+
+priv fn stroke(mut c: ui.canvas.Ctx, x: f32, y: f32, to_x: f32, to_y: f32, width: f32, ink: ui.Color) {
+    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(to_x, to_y), ui.canvas.StrokeStyle { width, ink })
+}
+
+priv fn plot_segment(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, floor: f32, ink: ui.Color) {
+    let left = ui.canvas.Pt.new(a.x, floor)
+    let right = ui.canvas.Pt.new(b.x, floor)
+    let tint = ink.with_alpha(0.21)
+    let fade = ink.with_alpha(0.025)
+    c.tri(a, b, left, tint, tint, fade, 0)
+    c.tri(b, right, left, tint, fade, fade, 0)
+    c.line(a, b, ui.canvas.StrokeStyle { width: 2.4, ink })
+}
+
+priv fn plot_series(mut c: ui.canvas.Ctx, values: [Option<f64>], size: ui.Size,
+    ceiling: f64, ink: ui.Color, area: bool) {
+    let prev: Option<ui.canvas.Pt> = .None
+    for i in 0..values.len() {
+        let .Some(value) = values[i] else {
+            prev = .None
+            continue
+        }
+        let p = ui.canvas.Pt.new(graph_x(i, values.len(), size.w), graph_y(value, ceiling, size.h))
+        if prev is .Some(a) {
+            if area { plot_segment(mut c, a, p, size.h - 4.0, ink) }
+            else { c.line(a, p, ui.canvas.StrokeStyle { width: 1.8, ink }) }
+        }
+        if i + 1 == values.len() || (prev.is_none() && values[i + 1].is_none()) {
+            c.arc(p, 1.8, 0.0, 6.28318, ui.canvas.StrokeStyle { width: 3.5, ink })
+        }
+        prev = .Some(p)
+    }
+}
+
+priv fn chart_grid(mut c: ui.canvas.Ctx, size: ui.Size, steps: u64) {
+    let grid = color(0x2a3545)
+    for i in 0..=steps {
+        let y = 4.0 + (size.h - 8.0) * i.to_f32() / steps.to_f32()
+        stroke(mut c, 4.0, y, size.w - 4.0, y, 1.0, grid)
+    }
+    for i in 0..=(steps * 2) {
+        let x = graph_x(i, steps * 2 + 1, size.w)
+        stroke(mut c, x, 4.0, x, size.h - 4.0, 1.0, grid)
+    }
+}
+
+priv fn usage_graph(mut v: ui.View<DashMsg>, state: Dashboard, size: ui.Size) {
+    let values: Vec<Option<f64>> = []
+    for i in 0..state.points.len() {
+        if state.points.get(i) is .Some(p) { values.push(chart_value(p, state.selected)) }
+    }
+    let ink = metric_color(state.selected)
+    v.canvas_static("graph", size) { mut c =>
+        chart_grid(mut c, size, 4)
+        plot_series(mut c, values, size, 100.0, ink, true)
+    }
+}
+
+priv fn network_graph(mut v: ui.View<DashMsg>, state: Dashboard, size: ui.Size) {
+    let down: Vec<Option<f64>> = []
+    let up: Vec<Option<f64>> = []
+    let peak = 1.0
+    for i in 0..state.points.len() {
+        if state.points.get(i) is .Some(p) && p.network is .Some(rates) {
+            if rates.download > peak { peak = rates.download }
+            if rates.upload > peak { peak = rates.upload }
+            down.push(.Some(rates.download))
+            up.push(.Some(rates.upload))
+        } else {
+            down.push(.None)
+            up.push(.None)
+        }
+    }
+    v.canvas_static("rates", size) { mut c =>
+        chart_grid(mut c, size, 2)
+        plot_series(mut c, down, size, peak, color(MINT), false)
+        plot_series(mut c, up, size, peak, color(LILAC), false)
+    }
+}

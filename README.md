@@ -1,8 +1,8 @@
 # SysMon for Windows
 
-**Phase 3E · Resource usage alerts**
+**Phase 4A · Native Windows dashboard**
 
-SysMon shows overall and per-logical-processor CPU usage, memory, GPU load and memory, available GPU temperatures, disks, network traffic and the five busiest Windows processes. It refreshes once per second by default. Use `--sort memory` to find the largest working sets. Use [resource alerts](#resource-usage-alerts) to flag sustained high usage. Enable [local SQLite history](#historical-metric-recording) to review earlier intervals. The program uses Blood and Windows APIs directly, with no external packages or native shims.
+SysMon shows overall and per-logical-processor CPU usage, memory, GPU load and memory, available GPU temperatures, disks, network traffic and the five busiest Windows processes. It refreshes once per second by default. Use `--sort memory` to find the largest working sets. Use [resource alerts](#resource-usage-alerts) to flag sustained high usage. Enable [local SQLite history](#historical-metric-recording) to review earlier intervals. Run `SysMon.exe --gui` for the [native dashboard](#native-dashboard) or omit `--gui` for the terminal. Both use the same Blood collectors and Windows APIs.
 
 ## Run the monitor
 
@@ -34,6 +34,7 @@ This illustrative example uses `--cores all --interval-ms 250 --top 2` on a four
 
 | Option | Meaning |
 | --- | --- |
+| `--gui` | Open the native Windows dashboard. Use with live options, including `--history` and `--count`. Incompatible with `--history-last`. |
 | `-i`, `--interval-ms` | Milliseconds between samples, from 100 to 60000 inclusive. Default 1000. |
 | `-n`, `--count` | Stop after a positive number of intervals. Omit for continuous monitoring. The baseline is excluded. Missing intervals count toward the limit. |
 | `--cores` | `auto` (default) fits the grid to the terminal and shows the busiest logical processor if space is tight. `all` shows every logical processor, scrolling if necessary. `off` skips the logical processor query. |
@@ -61,6 +62,36 @@ Pipes, files and consoles without virtual terminal support receive one combined 
 
 Ctrl+C uses the Windows console's interrupt handling. An isolated console test confirmed exit with status `0xC000013A`. A host that passes a literal control character as input may leave the monitor running. Use `--count` for automated runs.
 
+## Native dashboard
+
+Open the live window from PowerShell in the project root after the [build](#build-and-verify).
+
+```powershell
+.\build\SysMon.exe --gui
+.\build\SysMon.exe --gui --interval-ms 500 --sort memory --top 8 --alerts
+.\build\SysMon.exe --gui --history .\build\session.db --count 30
+.\build\SysMon.exe --history .\build\session.db --history-last 30
+```
+
+**Using the window**
+
+- The first frame says **Measuring** while the rate counters acquire a second reading. Once live, select **CPU**, **Memory**, **GPU** or **Disk** to change the large graph. Each card shows the current value. The border identifies the selected series.
+- CPU uses the existing overall CPU measurement. Memory shows physical RAM in use. GPU shows the highest available engine utilization across adapters. Disk shows capacity used on the fullest readable drive. The leading GPU or drive can change between samples.
+- The large graph spans 0–100%. The network panel uses a shared scale for download and upload, adjusted to the largest displayed rate. It sums interfaces with valid rates, so a VPN and its physical link may count the same traffic twice. `N/A` and gaps indicate missing data. Zero is a valid reading.
+- Both charts keep the last 60 samples in this session. The newest reading is at the right. Equal horizontal steps represent successive samples even if their elapsed times differ. Opening the window starts an empty graph, including when appending to a database.
+- **Refresh** cycles through 500, 1000, 2000 and 5000 ms and any custom starting interval. **Sort by** switches the top processes between CPU share and working set on the next sample. Sorting also changes which process rows are retained in SQLite. `--top 0` disables this panel's collector.
+- Resize below 900 logical pixels for two columns of cards and stacked charts. Scroll the body to see additional processes and alerts. The compact table keeps name, PID, CPU and working set. Use **Esc** or close the window to stop. `--count` closes it after the requested number of samples.
+- Use the same [alert options](#resource-usage-alerts) as the CLI. The window shows alert states and stderr reports transitions. Recording is opt-in with `--history`. Read existing rows separately with `--history-last`.
+
+### Framework investigation and Blood concepts
+
+Blood 0.0.26 ships a [first-party UI package](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/README.md) with experimental Windows support through Win32, Direct3D 12 and DirectWrite. SysMon needs a single window, so it uses `ui.Window` and `ui.Scene` directly. The separate [ui.app runner](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/ui/app) is useful for multiple windows, panels and overlays. The native host, text layout and graphics backend come from [Blood's UI package](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/package.blood). SysMon's application code stays in Blood.
+
+- **Packages and effects.** [package.lock](package.lock) pins the ten resolved packages. The [manifest](package.blood) grants `ui` native FFI and the specific live resize callback `blood_ui_live_relayout_cb`. Only the window loop and presentation need `ui.WindowHost`. A failed window open propagates as `DashboardError` and exits with code 1. Run without `--gui` for the terminal.
+- **State and messages.** `ui.View<DashMsg>` describes the controls. The `DashMsg` enum lists the events and `match` handles each one. The draw function borrows the model. The update function takes `mut state` to change selection, cadence or sorting. Neither calls Windows collectors.
+- **Ownership.** Once per interval, `sample_system` collects the readings and `evaluate_alerts` checks all processes before the top list is trimmed. `history_sample` consumes the frame with `move`. The optional SQLite writer borrows that row, then the dashboard takes ownership. A bounded `std.VecDeque` stores only chart values. `Option<f64>` keeps missing measurements distinct from zero.
+- **Timing and cleanup.** The host waits for input or the remaining monotonic interval. Repaints can use the latest snapshot without taking a new sample. `defer` closes the window, GPU query and writer on normal exit and propagated failures. Collection and SQLite writes are synchronous. A slow query or busy database can delay window input. Each collector retains its own timestamp.
+
 ## Build and verify
 
 Use PowerShell 7 beside [package.blood](package.blood). If a terminal predates the tools' installation on the development machine, reopen it or update PATH for this session.
@@ -69,24 +100,26 @@ Use PowerShell 7 beside [package.blood](package.blood). If a terminal predates t
 $env:Path = "$env:LOCALAPPDATA\Programs\Blood-0.0.26\bin;$env:ProgramFiles\LLVM\bin;$env:Path"
 ```
 
-The following commands stop on the first failed build step. Expect 122 tests per suite, 1,024 generated cases each for overall CPU, logical CPU, GPU, RAM, disk, network, process, history and alert properties, a successful check and three combined readings. Lint exits successfully with one advisory about the size of the native network row. The network section explains why.
+The following commands stop on the first failed build step. Expect 131 tests per suite, 1,024 generated cases each for overall CPU, logical CPU, GPU, RAM, disk, network, process, history, alerts and dashboard chart coordinates, a successful check and three combined readings. Lint exits successfully with one advisory about the size of the native network row. The network section explains why.
 
 ```powershell
 New-Item -ItemType Directory -Force -Path .\build | Out-Null
-blood test &&
+blood pkg fetch --frozen &&
+    blood test &&
     blood test --engine native &&
     blood test --engine native --release &&
     blood test --engine vm --seeds 1024 -k 'percentage is bounded' &&
     blood test --engine vm --seeds 1024 -k 'network rates are nonnegative' &&
     blood test --engine vm --seeds 1024 -k 'history process retention' &&
     blood test --engine vm --seeds 1024 -k 'alert transitions require' &&
+    blood test --engine vm --seeds 1024 -k 'dashboard chart coordinates' &&
     blood check &&
     blood lint &&
     blood build sysmon.main --target x86_64-pc-windows-msvc -o .\build\SysMon.exe &&
     .\build\SysMon.exe --count 3
 ```
 
-For a quick iteration, run `blood test` and `blood run -- --interval-ms 250 --count 6`. Use `blood test --list` to see the individual tests.
+The first fetch needs network access to the pinned Blood packages. Keep `package.lock` in the checkout. For a quick iteration, run `blood test` and `blood run -- --interval-ms 250 --count 6`. Use `blood test --list` to see the individual tests.
 
 ## Resource usage alerts
 
@@ -389,6 +422,10 @@ All files share `namespace sysmon`. Sibling `*_tests.blood` files are omitted fr
 | Source | Role | Tests |
 | --- | --- | --- |
 | [src/main.blood](src/main.blood) | Parse arguments with `@derive(cli.Command)`, validate bounds, wire the Windows services and run the loop. | [CLI and simulated time](src/main_tests.blood) |
+| [src/ui/dashboard.blood](src/ui/dashboard.blood) | Open the window, handle messages, schedule samples and present each scene. | [Window options, controls and waiting](src/ui/dashboard_tests.blood) |
+| [src/ui/dashboard_model.blood](src/ui/dashboard_model.blood) | Select device values, sum rates and bound the session history. | [Missing data, aggregation and eviction](src/ui/dashboard_tests.blood) |
+| [src/ui/components.blood](src/ui/components.blood) and [panels](src/ui/panels.blood) | Draw cards, controls, alerts and a responsive process table. | [Headless view builds](src/ui/dashboard_tests.blood) |
+| [src/ui/charts.blood](src/ui/charts.blood) | Plot the selected resource and the interface rates with Blood canvas drawing commands. | [Geometry, gaps and canvas limits](src/ui/dashboard_tests.blood) |
 | [src/platform/windows/cpu_windows.blood](src/platform/windows/cpu_windows.blood) | Declare the Windows ABI and convert each [FILETIME](https://learn.microsoft.com/en-us/windows/win32/api/minwinbase/ns-minwinbase-filetime) to a 64-bit tick count. | [Windows calls and word boundaries](src/platform/windows/cpu_windows_tests.blood) |
 | [src/platform/windows/memory_windows.blood](src/platform/windows/memory_windows.blood) | Define the SDK structure and call `GlobalMemoryStatusEx`. | [Structure size, alignment and a live read](src/platform/windows/memory_windows_tests.blood) |
 | [src/core/memory.blood](src/core/memory.blood) | Check capacities and calculate physical usage in bytes and percent. | [Boundary values and generated properties](src/core/memory_tests.blood) |
@@ -420,7 +457,7 @@ All files share `namespace sysmon`. Sibling `*_tests.blood` files are omitted fr
 
 **Ownership and borrowing.** The Windows memory collector owns a fresh buffer. `WindowsMemory.status(mut buffer)` borrows it exclusively for the duration of the call. The returned snapshot contains numbers, so it retains no reference to that buffer. The combined `SystemSample` moves as a single value. The sampler owns its CPU history, which `cpu_stats` borrows for reading.
 
-**Typed effects and failure handling.** `needs` makes each function's dependencies visible. `main` supplies `WindowsCpu`, `WindowsCores`, `WindowsMemory`, `WindowsDisk`, `WindowsNetwork`, `WindowsProcesses`, `WindowsGpu`, `WindowsGpuCounters`, `WindowsConsole`, `WindowsSqlite` and `std.Unsafe` through `provide`. The math functions require no OS access. `MemoryReading` distinguishes a valid snapshot, a failed call with a Windows error code and invalid counts. CPU uses `Result` for OS errors and `Option` for invalid intervals. Output errors propagate with `fails { std.sys.IoError }` and `?`.
+**Typed effects and failure handling.** `needs` makes each function's dependencies visible. `main` supplies `WindowsCpu`, `WindowsCores`, `WindowsMemory`, `WindowsDisk`, `WindowsNetwork`, `WindowsProcesses`, `WindowsGpu`, `WindowsGpuCounters`, `WindowsConsole`, `WindowsSqlite`, `ui.WindowHost` and `std.Unsafe` through `provide`. The math functions require no OS access. `MemoryReading` distinguishes a valid snapshot, a failed call with a Windows error code and invalid counts. CPU uses `Result` for OS errors and `Option` for invalid intervals. Output errors propagate with `fails { std.sys.IoError }` and `?`.
 
 **Disk ownership and effects.** The collector borrows a NUL-terminated UTF-16 root, such as `C:\`, for each Win32 call. The `@ptr` annotation passes the slice as a pointer without an extra length argument. Windows fills three distinct `mut u64` outputs. The owning `Vec<DiskVolume>` moves into the combined sample. The renderer borrows that list. A discovery error is represented by `Result`, while `DiskReading` separates valid capacity, an individual API failure and inconsistent measurements. Labels use `Option<str>` independently of capacity.
 
@@ -431,6 +468,21 @@ All files share `namespace sysmon`. Sibling `*_tests.blood` files are omitted fr
 **Testing.** `std.Tape` generates counter components and byte counts. Properties check GPU load under changing timer offsets, CPU bounds and reconstructed busy time, RAM and disk bounds, quota handling and exact conservation of bytes. The network property verifies nonnegative rates and checks that doubling the elapsed time halves both rates for the same counter deltas. `Clock.Test` simulates refresh intervals and separate acquisition times. `Stdio.Capture` checks the terminal and plain-text formats, including partial failures. Run `blood guide testing`, `blood guide effects` and `blood guide ffi` for the pinned compiler's rules.
 
 ## Live validation
+
+### Native dashboard checks
+
+The Windows 11 x64 build opened a native window at 150% display scaling. Selecting Memory switched the graph and narrowing the window changed the card grid to two columns. A session with SQLite enabled recorded 39 distinct samples. The first 33 used 150 ms and CPU ranking. After using both controls, the next six used 500 ms and memory ranking. Escape and the title-bar close action both returned exit code 0.
+
+To exercise the chart bound and retention, use a new database path in the following example. The low memory threshold intentionally triggers an alert on a typical machine.
+
+```powershell
+.\build\SysMon.exe --gui -i 100 -n 68 --gpu off --cores off --top 0 --alert-memory 1 --history .\build\window-test.db --history-limit 64
+$rows = @(.\build\SysMon.exe --history .\build\window-test.db --history-last 100 | ConvertFrom-Json)
+$rows.Count
+$rows[-1].alerts
+```
+
+The window closed after 68 intervals. The newest 64 records remained with the disabled collectors absent and the RAM alert active. Reopening the database with all collectors and `--top 500` recorded 345 processes on the first sample. The first alert appeared on sample three. A separate CLI run with `--count 3` produced three plain output rows.
 
 ### Resource alert checks
 
@@ -559,7 +611,7 @@ llvm-readobj --file-headers --coff-imports .\build\SysMon.exe |
     Select-String 'Machine:|Subsystem:|KERNEL32.dll|GetSystemTimes|GlobalMemoryStatusEx|GetLastError|GetActiveProcessorGroupCount|GetConsoleMode|GetStdHandle|GetLogicalDrives|GetDiskFreeSpaceExW|GetDriveTypeW|GetVolumeInformationW|ThreadErrorMode|IPHLPAPI.dll|GetIfTable2|FreeMibTable|CreateToolhelp32Snapshot|Process32FirstW|Process32NextW|OpenProcess|GetProcessTimes|K32GetProcessMemoryInfo|GetExitCodeProcess|GetActiveProcessorCount|CloseHandle|GetConsoleScreenBufferInfo|GetModuleHandleW|GetProcAddress|D3DKMT|LocalAlloc|LocalFree|Pdh|sqlite3'
 ```
 
-The verified executable reports AMD64 and the Windows console subsystem. The imports include the runtime lookup functions. The native processor query is resolved at startup when enabled. This build covers overall CPU, logical processors, memory, GPUs, disk capacity, network traffic and processes. SQLite history and resource alerts are optional. The graphical dashboard remains for a later phase.
+The verified executable reports AMD64 and the Windows console subsystem. The imports include the runtime lookup functions. The native processor query is resolved at startup when enabled. This build covers overall CPU, logical processors, memory, GPUs, disk capacity, network traffic and processes. SQLite history and resource alerts are optional. The same executable opens the native dashboard with `--gui`.
 
 ## Requirements
 
@@ -573,7 +625,7 @@ Blood is pre-alpha. Its [Windows guide](https://github.com/anomalyco/blood/blob/
 | [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio-2022) | Desktop development with C++, x64 MSVC tools, Windows 10 or 11 SDK | Build Tools 2022, MSVC 14.44.35207, SDK 10.0.26100.0 |
 | Shell | PowerShell 7 for these commands | 7.7.0 |
 
-The SDK supplies the Windows and UCRT import libraries. Blood uses LLVM and the MSVC toolchain to produce a native console executable. The built file imports `KERNEL32.dll`, `IPHLPAPI.dll`, `GDI32.dll`, `pdh.dll`, `winsqlite3.dll`, Windows runtime libraries and `VCRUNTIME140.dll`. If a destination machine lacks the latter, install Microsoft's [x64 Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). The executable was tested on this Windows 11 machine. Windows 10 and older CPUs remain untested.
+The SDK supplies the Windows and UCRT import libraries. Blood uses LLVM and the MSVC toolchain to produce a native console executable. The built file imports `KERNEL32.dll`, `IPHLPAPI.dll`, `GDI32.dll`, `pdh.dll`, `winsqlite3.dll`, `d3d12.dll`, `dxgi.dll`, `DWrite.dll`, `dcomp.dll`, Windows runtime libraries and `VCRUNTIME140.dll`. If a destination machine lacks the latter, install Microsoft's [x64 Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). The executable was tested on this Windows 11 machine. Windows 10 and older CPUs remain untested.
 
 ### Install on a fresh machine
 
@@ -607,4 +659,4 @@ The original template prints `hello from sysmon`. This project uses the manifest
 
 ## Later phases
 
-The compiler's `blood guide packages` lists `ui` and `ui.app`. The [UI manifest](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/package.blood) includes a Windows C host. The UI has not been built or tested here. All collectors currently share one sampling loop. A slow device can delay a refresh. If this becomes a problem, evaluate scoped background tasks and preserve each collector’s timestamps.
+The dashboard currently summarizes the busiest GPU and fullest drive. Device-specific graphs and a searchable process explorer could build on the existing snapshots. If profiling shows slow collectors delaying interaction, evaluate scoped background tasks while preserving each collector’s timestamp.

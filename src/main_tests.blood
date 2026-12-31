@@ -2,6 +2,7 @@ namespace sysmon
 
 test "default refresh is one second and the monitor runs continuously" {
     let options = cli.parse<Options>([])?
+    assert !options.gui
     assert options.interval_ms == 1000
     assert options.count.is_none()
     assert options.history.is_none() && options.history_limit.is_none() && options.history_last.is_none()

@@ -4,6 +4,8 @@ namespace sysmon
 @derive(cli.Command)
 @cli.Command(name: "SysMon", version: "0.1.0")
 priv struct Options {
+    @cli.Command(help: "Open the native Windows dashboard")
+    gui: bool
     @cli.Command(short: "i", long: "interval-ms", default: "1000", help: "Refresh interval in milliseconds (100 to 60000)")
     interval_ms: u64
     @cli.Command(short: "n", help: "Stop after N intervals (default runs until Ctrl+C)")
@@ -60,8 +62,8 @@ priv fn valid_history_options(options: Options) -> bool {
 
 priv fn monitor(options: Options, sort: ProcessSort, move alarms: AlertMonitor)
     needs { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses,
-        WindowsGpu, WindowsGpuCounters, WindowsConsole, WindowsSqlite, std.Unsafe, std.sys.Clock, std.sys.Stdio }
-    fails { std.sys.IoError, HistoryError } {
+        WindowsGpu, WindowsGpuCounters, WindowsConsole, WindowsSqlite, ui.WindowHost, std.Unsafe, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, HistoryError, DashboardError } {
     if options.history is .Some(path) && options.history_last is .Some(count) {
         show_history(path, count)?
         return
@@ -72,7 +74,7 @@ priv fn monitor(options: Options, sort: ProcessSort, move alarms: AlertMonitor)
     defer finish_history(move writer)
     let interval_ns = options.interval_ms * 1_000_000
     let limit = options.count ?? std.u64.MAX
-    let interactive = std.sys.Stdio.is_tty(1)
+    let interactive = !options.gui && std.sys.Stdio.is_tty(1)
     let redraw = interactive && supports_redraw()
     if WindowsCpu.group_count() > 1 {
         std.sys.Stdio.eprintln("Multiple processor groups detected. Overall CPU covers the primary group only.")
@@ -94,6 +96,11 @@ priv fn monitor(options: Options, sort: ProcessSort, move alarms: AlertMonitor)
     let processes = ProcessSampler { top: options.top, sort, previous: Map.new() }
     let first_memory: MemoryReading = if redraw { read_memory() } else { .Invalid }
     let first_report = sample_processes(mut processes, first_memory)
+    if options.gui {
+        run_dashboard(options, writer, measured_at, mut sampler, mut logical, mut baseline,
+            mut graphics, mut processes, mut alarms)?
+        return
+    }
     let screen = Screen { live: redraw, all_cores: options.cores == "all" }
     if interactive {
         let mode = if writer.is_some() {
@@ -164,6 +171,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
             std.sys.Stdio.eprintln("--gpu must be on or off")
             return 2
         }
+        if options.gui && options.history_last.is_some() {
+            std.sys.Stdio.eprintln("--gui cannot be combined with --history-last")
+            return 2
+        }
         if !valid_history_options(options) {
             std.sys.Stdio.eprintln("Use --history FILE with at most one of --history-limit N or --history-last N (1 to 1000000)")
             return 2
@@ -171,7 +182,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
         let alarms = configure_alerts(options)?
         provide { std.Unsafe } {
             provide { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork,
-                WindowsProcesses, WindowsGpu, WindowsGpuCounters, WindowsConsole, WindowsSqlite } {
+                WindowsProcesses, WindowsGpu, WindowsGpuCounters, WindowsConsole, WindowsSqlite, ui.WindowHost } {
                 monitor(options, sort, move alarms)?
             }
         }
@@ -180,6 +191,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
         AlertUsage { message } => {
             std.sys.Stdio.eprintln(message)
             2
+        },
+        DashboardError {} => {
+            std.sys.Stdio.eprintln("SysMon could not open the native dashboard. Check Windows graphics support or run without --gui.")
+            1
         },
         HistoryError { operation, code } => {
             let suffix = if code != 0 { " (SQLite code $code)" } else { "" }

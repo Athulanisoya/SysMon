@@ -1,0 +1,129 @@
+namespace sysmon
+
+test "dashboard is opt-in and rejects history replay before opening the window" {
+    let options = cli.parse<Options>(["--gui", "--history", "example.db", "--count", "2"])?
+    assert options.gui && options.count == .Some(2)
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test } {
+        for arg in ["--gui", "--history", "example.db", "--history-last", "1"] {
+            std.sys.Env.Test.push_arg(arg)
+        }
+        assert main() == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--gui cannot be combined with --history-last")
+        assert std.sys.Clock.Test.reading() == 0
+    }
+}
+
+test "dashboard projects the same frame as history and keeps zero distinct from missing" {
+    let state = new_dashboard(250, .Memory, true)
+    let row = example_history("2026-01-01T00:00:00Z")
+    row.alerts.push(test_alert(.Raised))
+    update_dashboard(mut state, move row)
+    assert state.points.len() == 1
+    assert state.points.back() is .Some(p) && p.cpu == .Some(0.0) && p.memory == .Some(50.0)
+    assert state.points.back() is .Some(p) && p.disk == .Some(25.0) && p.gpu == .Some(25.0)
+    assert state.row is .Some(r) && r.alerts[0].status == .Raised && r.process_count == .Some(2)
+    let missing = example_history("later")
+    missing.cpu_percent = .None
+    missing.disks = .None
+    missing.memory = .None
+    missing.network = .None
+    missing.gpus = .None
+    update_dashboard(mut state, move missing)
+    assert state.points.back() is .Some(p) && p.cpu.is_none() && p.memory.is_none() && p.network.is_none()
+    assert state.points.back() is .Some(p) && p.disk.is_none() && p.gpu.is_none()
+    assert state.gpu_detail == "Disabled" && state.disk_detail == "No capacity data"
+}
+
+test "dashboard selects the fullest disk and busiest GPU and sums only known interface rates" {
+    let state = new_dashboard(1000, .Cpu, false)
+    let frame = example_frame()
+    let disk = test_volume()
+    disk.drive = "X:"
+    disk.reading = disk_reading(100, 10, 10)
+    frame.disks = .Ok([test_volume(), move disk])
+    let gpu = example_gpu_reading()
+    gpu.percent = .Some(80.0)
+    gpu.adapter.name = "Graphics B"
+    frame.gpu = .Ready { rows: [move gpu, example_gpu_reading()], counter_error: .None }
+    let second = test_network_reading()
+    second.rates = .Some(TransferRates { download: 1024.0, upload: 100.0 })
+    let missing = test_network_reading()
+    missing.rates = .None
+    frame.network = .Ok([test_network_reading(), move missing, move second])
+    update_dashboard(mut state, history_sample(move frame, "now", 1000, 0))
+    assert state.disk_detail.starts_with("X:") && state.gpu_detail == "Graphics B"
+    assert state.points.back() is .Some(p) && chart_value(p, .Disk) == .Some(90.0) && chart_value(p, .Gpu) == .Some(80.0)
+    assert state.points.back() is .Some(p) && p.network is .Some(r) && r.download == 3072.0 && r.upload == 100.0
+}
+
+test "dashboard evicts old points and replaces the latest snapshot" {
+    let state = new_dashboard(1000, .Cpu, false)
+    for i in 0..=HISTORY_SIZE {
+        let row = example_history("$i")
+        row.cpu_percent = .Some(i.to_f64())
+        update_dashboard(mut state, move row)
+    }
+    assert state.points.len() == HISTORY_SIZE
+    assert state.points.front() is .Some(p) && p.cpu == .Some(1.0)
+    assert state.row is .Some(r) && r.recorded_utc == "$HISTORY_SIZE"
+}
+
+test "dashboard controls keep the selected metric and cycle back to a custom interval" {
+    let state = new_dashboard(350, .Cpu, false)
+    let cmds = ui.Cmds.new<DashMsg>()
+    cmds = dash_update(mut state, .Select(.Memory), move cmds)
+    cmds = dash_update(mut state, .Sort, move cmds)
+    for expected in [500u64, 1000u64, 2000u64, 5000u64, 350u64] {
+        cmds = dash_update(mut state, .Refresh, move cmds)
+        assert state.interval_ms == expected
+    }
+    assert state.selected == .Memory && state.sort == .Memory && state.points.len() == 0
+    assert next_refresh(5000, 1000) == 500
+}
+
+test "dashboard waits only for the remaining interval and handles late or backward clocks" {
+    assert dashboard_wait(10, 1, 100) == 100
+    assert dashboard_wait(0, 99_999_999, 100) == 1
+    assert dashboard_wait(0, 100_000_000, 100) == 0
+    assert dashboard_wait(0, std.u64.MAX, 60_000) == 0
+}
+
+test "dashboard plots leave gaps at missing samples and fit the native canvas budget" {
+    let size = ui.Size.new(480.0, 160.0)
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, size.w, size.h), 0)
+    let gap: Vec<Option<f64>> = [.Some(0.0), .None, .Some(100.0), .Some(50.0)]
+    plot_series(mut c, gap, size, 100.0, color(MINT), true)
+    assert c.tri_len() == 2
+    let full: Vec<Option<f64>> = []
+    for i in 0..HISTORY_SIZE { full.push(.Some(i.to_f64())) }
+    let chart = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, size.w, size.h), 0)
+    chart_grid(mut chart, size, 4)
+    plot_series(mut chart, full, size, 100.0, color(MINT), true)
+    assert chart.tri_len() == (HISTORY_SIZE - 1) * 2 && chart.dropped() == 0
+}
+
+test "dashboard builds wide and compact views without opening a Windows host" {
+    let state = new_dashboard(500, .Cpu, false)
+    let first = ui.View.empty<DashMsg>(1080.0, 760.0)
+    dash_draw(state, mut first)
+    first.finish_build()
+    let row = example_history("now")
+    row.alerts.push(test_alert(.Active))
+    update_dashboard(mut state, move row)
+    for width in [600.0f32, 1080.0f32] {
+        let v = ui.View.empty<DashMsg>(width, 600.0)
+        dash_draw(state, mut v)
+        v.finish_build()
+        assert v.node_count() > first.node_count()
+    }
+}
+
+test "dashboard chart coordinates stay in bounds for valid percentages" (seed: u64, mut t: std.Tape) {
+    let count = t.uint_span(1, HISTORY_SIZE)
+    let index = t.uint_span(0, count - 1)
+    let value = t.uint_span(0, 10000).to_f64() / 100.0
+    let x = graph_x(index, count, 480.0)
+    let y = graph_y(value, 100.0, 160.0)
+    assert x >= 4.0 && x <= 476.0
+    assert y >= 4.0 && y <= 156.0
+}

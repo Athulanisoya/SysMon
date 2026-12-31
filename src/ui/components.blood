@@ -1,0 +1,137 @@
+namespace sysmon
+
+priv const INK: u32 = 0xeff4fc
+priv const MUTED: u32 = 0xa4b2c6
+priv const MINT: u32 = 0x56e2c2
+priv const LILAC: u32 = 0xb099ff
+priv const SKY: u32 = 0x73baff
+priv const GOLD: u32 = 0xffbe73
+
+priv fn color(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+priv fn metric_name(metric: ChartMetric) -> str {
+    match metric {
+        .Cpu => "CPU",
+        .Memory => "Memory",
+        .Gpu => "GPU",
+        .Disk => "Disk",
+    }
+}
+
+priv fn metric_color(metric: ChartMetric) -> ui.Color {
+    color(match metric {
+        .Cpu => MINT,
+        .Memory => LILAC,
+        .Gpu => SKY,
+        .Disk => GOLD,
+    })
+}
+
+priv fn caption(mut v: ui.View<DashMsg>, size: f32, rgb: u32, strong: bool) -> ui.StyleId {
+    let face = if strong { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    v.style(ui.Style { font: ui.Font { face, size_pt: size }, color: .Some(color(rgb)) })
+}
+
+priv fn panel(mut v: ui.View<DashMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(color(0x161e2b)), radius: 14.0, border_w: 1.0,
+        border: .Some(color(0x2b3647)), pad: ui.Insets.xy(18.0, 15.0),
+    })
+}
+
+priv fn control(mut v: ui.View<DashMsg>, key: str, title: str, msg: DashMsg) {
+    let style = v.style(ui.Style {
+        bg: .Some(color(0x222e40)), hover_bg: .Some(color(0x304157)),
+        pressed_bg: .Some(color(0x364d66)), color: .Some(color(INK)),
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD },
+        pad: ui.Insets.xy(14.0, 7.0), radius: 8.0, border_w: 1.0, border: .Some(color(0x394963)),
+    })
+    v.button_styled(key, title, style, msg)
+}
+
+priv fn marker(mut v: ui.View<DashMsg>, key: str, ink: ui.Color) {
+    let style = v.style(ui.Style { bg: .Some(ink), radius: 4.0 })
+    v.rect(key, ui.Box { w: ui.Sizing.fixed(8.0), h: ui.Sizing.fixed(8.0), style })
+}
+
+priv fn dashboard_header(mut v: ui.View<DashMsg>, state: Dashboard) {
+    v.row("header", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.canvas_static("pulse", ui.Size.new(34.0, 32.0)) { mut c =>
+            let ink = color(MINT)
+            stroke(mut c, 1.0, 17.0, 8.0, 17.0, 3.0, ink)
+            stroke(mut c, 8.0, 17.0, 13.0, 4.0, 3.0, ink)
+            stroke(mut c, 13.0, 4.0, 20.0, 28.0, 3.0, ink)
+            stroke(mut c, 20.0, 28.0, 25.0, 13.0, 3.0, ink)
+            stroke(mut c, 25.0, 13.0, 28.0, 17.0, 3.0, ink)
+            stroke(mut c, 28.0, 17.0, 33.0, 17.0, 3.0, ink)
+        }
+        let brand = caption(mut v, 24.0, INK, true)
+        let status = caption(mut v, 13.0, MINT, true)
+        v.text("title", "SysMon", brand)
+        v.spacer("space", .Fill, .Hug)
+        marker(mut v, "live", color(MINT))
+        let label = if state.row.is_none() { "Measuring" } else if state.recording { "Live   /   Recording" } else { "Live" }
+        v.text("status", label, status)
+        control(mut v, "refresh", "Refresh   ${state.interval_ms} ms", .Refresh)
+    }
+}
+
+priv fn metric_detail(state: Dashboard, metric: ChartMetric) -> str {
+    let .Some(row) = state.row else { return "Measuring" }
+    match metric {
+        .Cpu => if row.cores is .Some(cores) { "${cores.len()} logical processors" } else { "Overall utilization" },
+        .Memory => if row.memory is .Some(m) { "${gib(m.used, 1)} of ${gib(m.total, 1)} GiB" } else { "Unavailable" },
+        .Gpu => state.gpu_detail.clone(),
+        .Disk => state.disk_detail.clone(),
+    }
+}
+
+priv fn resource_card(mut v: ui.View<DashMsg>, state: Dashboard, metric: ChartMetric, width: f32) {
+    let ink = metric_color(metric)
+    let selected = state.selected == metric
+    let border = if selected { ink } else { color(0x2b3647) }
+    let bg = if selected { ui.Color.mix_srgb(color(0x161e2b), ink, 0.07) } else { color(0x161e2b) }
+    let style = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(color(0x223044)), radius: 14.0, border_w: 1.0,
+        border: .Some(border), hover_border: .Some(ink), pad: ui.Insets.xy(17.0, 13.0),
+    })
+    let name = metric_name(metric)
+    let value: Option<f64> = if state.points.back() is .Some(point) { chart_value(point, metric) } else { .None }
+    v.col(name, ui.Box { style, gap: 6.0 }) { mut v =>
+        let title = caption(mut v, 14.0, INK, true)
+        let number = caption(mut v, 29.0, INK, true)
+        let info = caption(mut v, 12.5, MUTED, false)
+        v.row("heading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            marker(mut v, "color", ink)
+            v.text("name", name, title)
+        }
+        v.text("value", process_percent(value), number)
+        v.text_box("detail", metric_detail(state, metric), .Fill, ui.Sizing.fixed(18.0), info)
+        v.canvas_static("meter", ui.Size.new(width, 8.0)) { mut c =>
+            stroke(mut c, 2.0, 5.0, width - 2.0, 5.0, 4.0, color(0x324054))
+            if value is .Some(p) && p > 0.0 {
+                stroke(mut c, 2.0, 5.0, 2.0 + (width - 4.0) * (p / 100.0).to_f32(), 5.0, 4.0, ink)
+            }
+        }
+    }
+    v.on_click(.Select(metric))
+}
+
+priv fn cards(mut v: ui.View<DashMsg>, state: Dashboard, width: f32, compact: bool) {
+    let inner = if compact { (width - 14.0) / 2.0 } else { (width - 42.0) / 4.0 }
+    let track = inner - 34.0
+    v.row("cards", ui.Box { gap: 14.0 }) { mut v =>
+        resource_card(mut v, state, .Cpu, track)
+        resource_card(mut v, state, .Memory, track)
+        if !compact {
+            resource_card(mut v, state, .Gpu, track)
+            resource_card(mut v, state, .Disk, track)
+        }
+    }
+    if compact {
+        v.row("more", ui.Box { gap: 14.0 }) { mut v =>
+            resource_card(mut v, state, .Gpu, track)
+            resource_card(mut v, state, .Disk, track)
+        }
+    }
+}
