@@ -1,0 +1,65 @@
+namespace sysmon
+
+// A page retains compact chart points and just one full snapshot. Pin the
+// upper ID at open so an appending writer cannot shift the page boundaries.
+priv fn load_replay_page(mut state: Dashboard, db: u64, ceiling: i64, page_size: u64)
+    needs { WindowsSqlite, std.Unsafe } fails { HistoryError } {
+    let statement = history_page(db, ceiling, state.page * page_size, page_size)?
+    defer sqlite_finalize(statement)
+    state.points = std.VecDeque.with_capacity<ChartPoint>(page_size)
+    state.cursor = .None
+    state.pinned_end = 0
+    state.row = .None
+    loop {
+        let status = WindowsSqlite.step(statement)
+        if status == SQLITE_DONE { break }
+        if status != SQLITE_ROW { fail HistoryError { operation: "Read chart history", code: status } }
+        let row = stored_sample(statement)?
+        let stamp = std.time.parse_rfc3339(row.recorded_utc) ?? { fail HistoryError { operation: "Invalid recorded timestamp" } }
+        let id = WindowsSqlite.column_int(statement, 1)
+        append_point(mut state, chart_point(row, id, stamp.ns / 1_000_000), row.interval_ms)
+        state.shown_id = id
+        state.row = .Some(move row)
+    }
+    let .Some(first) = state.points.front() else {
+        fail HistoryError { operation: "No recorded samples on this page" }
+    }
+    state.older = first.id > sqlite_scalar(db, c"SELECT min(id) FROM samples")?
+}
+
+// Keep database access out of draw and input callbacks. Hover, resize and
+// redraw never re-read a row unless the selected sample actually changes.
+priv fn sync_replay(mut state: Dashboard, db: u64) -> bool
+    needs { WindowsSqlite, std.Unsafe } fails { HistoryError } {
+    let .Some(point) = state.points.get(state.cursor ?? last_index(state)) else { return false }
+    if point.id == state.shown_id { return false }
+    let row = history_by_id(db, point.id)?
+    state.shown_id = point.id
+    state.row = .Some(move row)
+    true
+}
+
+priv fn replay_dashboard(path: str) needs { WindowsSqlite, std.Unsafe, ui.WindowHost }
+    fails { DashboardError, HistoryError } {
+    let db = sqlite_open(path, true)?
+    defer sqlite_close(db)
+    history_schema(db, false)?
+    let ceiling = sqlite_scalar(db, c"SELECT coalesce(max(id), 0) FROM samples")?
+    let state = new_dashboard(1000, .Cpu, false)
+    state.replay = true
+    state.range_ms = 0
+    load_replay_page(mut state, db, ceiling, CHART_LIMIT)?
+    let host = open_dashboard(true)?
+    defer host.window.close()
+    loop {
+        paint_dashboard(mut host.window, mut host.scene, state)
+        let previous = state.page
+        if !dashboard_input(mut host, mut state, 1000) { return }
+        if previous != state.page {
+            load_replay_page(mut state, db, ceiling, CHART_LIMIT)?
+            host.scene.invalidate()
+        } else if sync_replay(mut state, db)? {
+            host.scene.invalidate()
+        }
+    }
+}

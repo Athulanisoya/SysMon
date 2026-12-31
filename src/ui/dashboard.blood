@@ -3,14 +3,34 @@ namespace sysmon
 @derive(Copy)
 priv struct DashboardError {}
 
-@derive(Copy, Eq)
-priv enum DashMsg { Select(ChartMetric), Refresh, Sort, Close }
+@derive(Copy)
+priv enum DashMsg {
+    Select(ChartMetric), Refresh, Sort, Close, Range(u64), Fit, Scrub(f32), Peak(u64),
+    Previous, Next, First, Latest, Hold, Older, Newer,
+}
 
 priv fn dash_update(mut state: Dashboard, move msg: DashMsg, move cmds: ui.Cmds<DashMsg>) -> ui.Cmds<DashMsg> {
     match msg {
         .Select(metric) => { state.selected = metric },
         .Refresh => { state.interval_ms = next_refresh(state.interval_ms, state.initial_ms) },
         .Sort => { state.sort = if state.sort == .Cpu { .Memory } else { .Cpu } },
+        .Range(ms) => select_range(mut state, ms),
+        .Fit => { state.fit = !state.fit },
+        .Scrub(ratio) => {
+            let i = nearest_sample(state, chart_window(state), ratio)
+            inspect_sample(mut state, i)
+        },
+        .Peak(i) => inspect_sample(mut state, i),
+        .Previous => step_cursor(mut state, false),
+        .Next => step_cursor(mut state, true),
+        .First => inspect_sample(mut state, 0),
+        .Latest => { state.cursor = .None },
+        .Hold => {
+            if state.cursor.is_some() { state.cursor = .None }
+            else { inspect_sample(mut state, last_index(state)) }
+        },
+        .Older => { if state.older { state.page += 1 } },
+        .Newer => { if state.page > 0 { state.page -= 1 } },
         .Close => cmds.quit(),
     }
     move cmds
@@ -18,22 +38,49 @@ priv fn dash_update(mut state: Dashboard, move msg: DashMsg, move cmds: ui.Cmds<
 
 priv fn dash_draw(state: Dashboard, mut v: ui.View<DashMsg>) {
     v.key(.Escape, ui.Mods {}, .Close)
+    v.key(.Left, ui.Mods {}, .Previous)
+    v.key(.Right, ui.Mods {}, .Next)
+    v.key(.Home, ui.Mods {}, .First)
+    v.key(.End, ui.Mods {}, .Latest)
     let width = v.width()
     let height = v.height()
     let compact = width < 900.0
     let margin: f32 = if compact { 14.0 } else { 24.0 }
     let inside = width - margin * 2.0
-    let extra = if height > 760.0 { (height - 760.0) * 0.6 } else { 0.0 }
+    let extra = if height > 826.0 { (height - 826.0) * 0.6 } else { 0.0 }
     let style = v.style(ui.Style { bg: .Some(color(0x0d131d)), pad: ui.Insets.xy(margin, 18.0) })
     v.col("root", ui.Box { h: .Fill, style, gap: 18.0 }) { mut v =>
         dashboard_header(mut v, state)
         v.scroll("body", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
             cards(mut v, state, inside, compact)
-            if state.row is .Some(row) { dashboard_alerts(mut v, row, compact) }
+            timeline_controls(mut v, state, compact)
             dashboard_charts(mut v, state, inside, compact, extra)
+            if state.row is .Some(row) { dashboard_alerts(mut v, row, compact, state.replay) }
             process_panel(mut v, state, compact)
         }
     }
+}
+
+priv struct DashboardHost {
+    window: ui.Window
+    scene: ui.Scene<DashMsg>
+    events: buf<ui.engine.HostEvent>
+}
+
+priv fn open_dashboard(replay: bool) -> DashboardHost needs { ui.WindowHost } fails { DashboardError } {
+    let title = if replay { "SysMon · History" } else { "SysMon" }
+    let window = ui.Window.open(1080.0, 826.0, title, .Dark, .Standard {})
+    if !window.is_open() { fail DashboardError {} }
+    let _ = window.set_min_size(600.0, 420.0)
+    let scene = ui.Scene.open<DashMsg>(192, 1080.0, 826.0)
+    let empty = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    let events = std.buf.filled<ui.engine.HostEvent>(32, empty)
+    DashboardHost { window, scene, events }
+}
+
+priv fn dashboard_input(mut host: DashboardHost, mut state: Dashboard, wait: u64) -> bool needs { ui.WindowHost } {
+    let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut host.events, 0, 32)
+    host.window.poll_inputs_with(wait, mut into, mut host.scene, mut state, ui.OutlineText {}, dash_draw, dash_update)
 }
 
 priv fn paint_dashboard(mut window: ui.Window, mut scene: ui.Scene<DashMsg>, state: Dashboard)
@@ -52,26 +99,17 @@ priv fn run_dashboard(options: Options, writer: Option<HistoryWriter>, start_ns:
     needs { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses,
         WindowsGpu, WindowsGpuCounters, WindowsSqlite, ui.WindowHost, std.Unsafe, std.sys.Clock, std.sys.Stdio }
     fails { HistoryError, DashboardError } {
-    let window = ui.Window.open(1080.0, 760.0, "SysMon", .Dark, .Standard {})
-    if !window.is_open() { fail DashboardError {} }
-    defer window.close()
-    let _ = window.set_min_size(600.0, 420.0)
-    let scene = ui.Scene.open<DashMsg>(160, 1080.0, 760.0)
+    let host = open_dashboard(false)?
+    defer host.window.close()
     let state = new_dashboard(options.interval_ms, processes.sort, writer.is_some())
-    let empty = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
-    let events = std.buf.filled<ui.engine.HostEvent>(32, empty)
     let measured_at = start_ns
-    paint_dashboard(mut window, mut scene, state)
+    paint_dashboard(mut host.window, mut host.scene, state)
     for _ in 0..(options.count ?? std.u64.MAX) {
         loop {
             let wait = dashboard_wait(measured_at, std.sys.Clock.now(), state.interval_ms)
-            let open = {
-                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
-                window.poll_inputs_with(wait, mut into, mut scene, mut state, ui.OutlineText {}, dash_draw, dash_update)
-            }
-            if !open { return }
+            if !dashboard_input(mut host, mut state, wait) { return }
             if dashboard_wait(measured_at, std.sys.Clock.now(), state.interval_ms) == 0 { break }
-            paint_dashboard(mut window, mut scene, state)
+            paint_dashboard(mut host.window, mut host.scene, state)
         }
         processes.sort = state.sort
         let sample = sample_system(mut sampler, mut logical, mut baseline, mut graphics, mut processes)
@@ -83,7 +121,7 @@ priv fn run_dashboard(options: Options, writer: Option<HistoryWriter>, start_ns:
         let row = history_sample(move sample, move utc, state.interval_ms, previous_ns)
         if writer is .Some(store) { save_history(store, row)? }
         update_dashboard(mut state, move row)
-        scene.invalidate()
-        paint_dashboard(mut window, mut scene, state)
+        host.scene.invalidate()
+        paint_dashboard(mut host.window, mut host.scene, state)
     }
 }

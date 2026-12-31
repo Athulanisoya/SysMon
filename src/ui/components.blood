@@ -69,20 +69,27 @@ priv fn dashboard_header(mut v: ui.View<DashMsg>, state: Dashboard) {
         let status = caption(mut v, 13.0, MINT, true)
         v.text("title", "SysMon", brand)
         v.spacer("space", .Fill, .Hug)
-        marker(mut v, "live", color(MINT))
-        let label = if state.row.is_none() { "Measuring" } else if state.recording { "Live   /   Recording" } else { "Live" }
-        v.text("status", label, status)
-        control(mut v, "refresh", "Refresh   ${state.interval_ms} ms", .Refresh)
+        if state.replay {
+            marker(mut v, "replay", color(MINT))
+            v.text("status", "History   /   Page ${state.page + 1}", status)
+            if state.older { control(mut v, "older", "Older", .Older) }
+            if state.page > 0 { control(mut v, "newer", "Newer", .Newer) }
+        } else {
+            marker(mut v, "live", color(MINT))
+            let label = if state.row.is_none() { "Measuring" } else if state.recording { "Live   /   Recording" } else { "Live" }
+            v.text("status", label, status)
+            control(mut v, "refresh", "Refresh   ${state.interval_ms} ms", .Refresh)
+        }
     }
 }
 
 priv fn metric_detail(state: Dashboard, metric: ChartMetric) -> str {
-    let .Some(row) = state.row else { return "Measuring" }
+    let .Some(point) = state.points.get(state.cursor ?? last_index(state)) else { return "Measuring" }
     match metric {
-        .Cpu => if row.cores is .Some(cores) { "${cores.len()} logical processors" } else { "Overall utilization" },
-        .Memory => if row.memory is .Some(m) { "${gib(m.used, 1)} of ${gib(m.total, 1)} GiB" } else { "Unavailable" },
-        .Gpu => state.gpu_detail.clone(),
-        .Disk => state.disk_detail.clone(),
+        .Cpu => point.cpu_detail.clone(),
+        .Memory => point.memory_detail.clone(),
+        .Gpu => point.gpu_detail.clone(),
+        .Disk => point.disk_detail.clone(),
     }
 }
 
@@ -96,7 +103,7 @@ priv fn resource_card(mut v: ui.View<DashMsg>, state: Dashboard, metric: ChartMe
         border: .Some(border), hover_border: .Some(ink), pad: ui.Insets.xy(17.0, 13.0),
     })
     let name = metric_name(metric)
-    let value: Option<f64> = if state.points.back() is .Some(point) { chart_value(point, metric) } else { .None }
+    let value: Option<f64> = if state.points.get(state.cursor ?? last_index(state)) is .Some(point) { chart_value(point, metric) } else { .None }
     v.col(name, ui.Box { style, gap: 6.0 }) { mut v =>
         let title = caption(mut v, 14.0, INK, true)
         let number = caption(mut v, 29.0, INK, true)
@@ -133,5 +140,53 @@ priv fn cards(mut v: ui.View<DashMsg>, state: Dashboard, width: f32, compact: bo
             resource_card(mut v, state, .Gpu, track)
             resource_card(mut v, state, .Disk, track)
         }
+    }
+}
+
+priv fn timeline_button(mut v: ui.View<DashMsg>, name: str, active: bool, msg: DashMsg) {
+    let bg = if active { color(0x19473f) } else { color(0x1c2736) }
+    let fg = if active { color(MINT) } else { color(INK) }
+    let style = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(color(0x304157)), color: .Some(fg), radius: 7.0,
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD }, pad: ui.Insets.xy(11.0, 6.0),
+    })
+    let key = if msg is .Peak(_) { "peak" } else { name.clone() }
+    v.button_styled(key, name, style, msg)
+}
+
+priv fn range_controls(mut v: ui.View<DashMsg>, state: Dashboard) {
+    timeline_button(mut v, "1 min", state.range_ms == 60_000, .Range(60_000))
+    timeline_button(mut v, "5 min", state.range_ms == 300_000, .Range(300_000))
+    timeline_button(mut v, "15 min", state.range_ms == 900_000, .Range(900_000))
+    timeline_button(mut v, "1 hr", state.range_ms == 3_600_000, .Range(3_600_000))
+    timeline_button(mut v, "All", state.range_ms == 0, .Range(0))
+}
+
+priv fn inspect_controls(mut v: ui.View<DashMsg>, state: Dashboard) {
+    let cursor = state.cursor ?? last_index(state)
+    let stamp = chart_time(state, cursor, true)
+    let style = caption(mut v, 13.0, if state.cursor.is_some() { MINT } else { MUTED }, true)
+    v.text("timestamp", stamp, style)
+    timeline_button(mut v, "‹", false, .Previous)
+    timeline_button(mut v, "›", false, .Next)
+    if state.replay {
+        timeline_button(mut v, "Latest", state.cursor.is_some(), .Latest)
+    } else {
+        let action = if state.cursor.is_some() { "Go live" } else { "Hold" }
+        timeline_button(mut v, action, state.cursor.is_some(), .Hold)
+    }
+}
+
+priv fn timeline_controls(mut v: ui.View<DashMsg>, state: Dashboard, compact: bool) {
+    let bar = ui.Box { gap: 7.0, align: .Center }
+    v.row("range", bar) { mut v =>
+        range_controls(mut v, state)
+        if !compact {
+            v.spacer("space", .Fill, .Hug)
+            inspect_controls(mut v, state)
+        }
+    }
+    if compact {
+        v.row("inspect", bar) { mut v => inspect_controls(mut v, state) }
     }
 }

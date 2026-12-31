@@ -1,0 +1,114 @@
+namespace sysmon
+
+priv fn timed_point(mut state: Dashboard, ms: i64, value: Option<f64>) {
+    append_point(mut state, ChartPoint { utc_ms: ms, cpu: value }, 1000)
+}
+
+test "timeline uses elapsed milliseconds for ranges and nearest-sample inspection" {
+    let state = new_dashboard(1000, .Cpu, false)
+    timed_point(mut state, 0, .Some(2.0))
+    timed_point(mut state, 1000, .Some(8.0))
+    timed_point(mut state, 2000, .Some(9.0))
+    timed_point(mut state, 61000, .Some(42.0))
+    let window = chart_window(state)
+    assert window.first == 1 && window.last == 3 && window.span_ms == 60_000
+    assert nearest_sample(state, window, 0.25) == 2 && nearest_sample(state, window, 0.75) == 3
+    assert nearest_sample(state, window, -1.0) == 1 && nearest_sample(state, window, 2.0) == 3
+    select_range(mut state, 300_000)
+    assert chart_window(state).first == 0
+    assert chart_time(state, 3, true) == "1970-01-01  00:01:01.000 UTC"
+}
+
+test "timeline holds both graphs across live samples and resumes at the newest point" {
+    let state = new_dashboard(1000, .Cpu, true)
+    for i in 0..3 {
+        let r = TransferRates { download: i.to_f64() * 128.0, upload: 0.0 }
+        append_point(mut state, ChartPoint { utc_ms: i.to_i64() * 1000, cpu: .Some(i.to_f64()), network: .Some(r) }, 1000)
+    }
+    let cmds = dash_update(mut state, .Scrub(0.5), ui.Cmds.new<DashMsg>())
+    timed_point(mut state, 3000, .Some(88.0))
+    let window = chart_window(state)
+    assert window.cursor == 1 && window.last == 2 && state.points.len() == 4
+    assert build_series(state, window, .Usage(.Cpu)).selected == .Some(1.0)
+    assert build_series(state, window, .Download).selected == .Some(128.0)
+    cmds = dash_update(mut state, .Previous, move cmds)
+    assert state.cursor == .Some(0)
+    cmds = dash_update(mut state, .Next, move cmds)
+    assert state.cursor == .Some(1)
+    cmds = dash_update(mut state, .Hold, move cmds)
+    assert state.cursor.is_none() && chart_window(state).last == 3
+    let _ = dash_update(mut state, .Fit, move cmds)
+    assert state.fit && state.recording
+}
+
+test "timeline avoids false lines across missing data clock reversals and recording pauses" {
+    let state = new_dashboard(1000, .Cpu, false)
+    timed_point(mut state, 1000, .Some(0.0))
+    timed_point(mut state, 1500, .None)
+    timed_point(mut state, 2100, .Some(5.0))
+    timed_point(mut state, 8710, .Some(10.0))
+    timed_point(mut state, 4000, .Some(25.0))
+    timed_point(mut state, 4000, .Some(60.0))
+    let data = build_series(state, chart_window(state), .Usage(.Cpu))
+    assert data.count == 5 && data.low == 0.0 && data.high == 60.0 && data.mean == 20.0
+    for i in 1..data.vertices.len() {
+        assert data.vertices[i].run != data.vertices[i - 1].run
+        assert data.vertices[i].offset > data.vertices[i - 1].offset
+    }
+    inspect_sample(mut state, 1)
+    assert build_series(state, chart_window(state), .Usage(.Cpu)).selected.is_none()
+}
+
+test "timeline fit handles flat and absent readings with valid scale bounds" {
+    let state = new_dashboard(1000, .Cpu, false)
+    let empty = build_series(state, chart_window(state), .Usage(.Memory))
+    assert empty.count == 0 && empty.selected.is_none()
+    assert usage_scale(empty, true).top == 100.0
+    for value in [0.0f64, 63.5, 100.0] {
+        let scale = usage_scale(Series { low: value, high: value, count: 1 }, true)
+        assert scale.bottom >= 0.0 && scale.top <= 100.0 && scale.bottom < scale.top
+        assert scale.bottom <= value && scale.top >= value
+    }
+}
+
+test "timeline range and cursor stay consistent when navigating past either edge" {
+    let state = new_dashboard(1000, .Cpu, false)
+    for i in 0..126 { timed_point(mut state, i.to_i64() * 1000, .Some(1.0)) }
+    inspect_sample(mut state, 0)
+    assert chart_window(state).first == 0 && chart_window(state).last == 60
+    step_cursor(mut state, false)
+    assert state.cursor == .Some(0)
+    select_range(mut state, 0)
+    assert chart_window(state).last == 125
+    select_range(mut state, 60_000)
+    assert chart_window(state).first == 0
+    inspect_sample(mut state, 125)
+    step_cursor(mut state, true)
+    assert chart_window(state).cursor == 125 && chart_window(state).first == 65
+}
+
+test "timeline reduction preserves isolated peaks and troughs in timestamp order" (seed: u64, mut t: std.Tape) {
+    let state = new_dashboard(1000, .Cpu, false)
+    state.range_ms = 0
+    let n = t.uint_span(65, 240)
+    let peak = t.uint_span(1, n - 3)
+    let valley = peak + 1
+    for i in 0..n {
+        let value = if i == peak { 100.0 } else if i == valley { 0.0 } else { 48.0 }
+        timed_point(mut state, i.to_i64() * 1000, .Some(value))
+    }
+    let data = build_series(state, chart_window(state), .Usage(.Cpu))
+    let _ = dash_update(mut state, .Peak(data.peak_index), ui.Cmds.new<DashMsg>())
+    assert state.cursor == .Some(peak)
+    assert data.count == n && data.vertices.len() <= 64
+    assert data.vertices[0].offset == 0 && data.vertices[data.vertices.len() - 1].offset == (n - 1) * 1000
+    let high = false
+    let low = false
+    for i in 1..data.vertices.len() {
+        let v = data.vertices[i]
+        assert v.offset > data.vertices[i - 1].offset
+        if v.value == 100.0 && v.offset == peak * 1000 { high = true }
+        if v.value == 0.0 && v.offset == valley * 1000 { low = true }
+    }
+    assert high && low
+}

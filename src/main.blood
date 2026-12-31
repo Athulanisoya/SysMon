@@ -6,6 +6,8 @@ namespace sysmon
 priv struct Options {
     @cli.Command(help: "Open the native Windows dashboard")
     gui: bool
+    @cli.Command(help: "Browse a recorded SysMon database read-only in the dashboard (requires --gui)")
+    replay: Option<str>
     @cli.Command(short: "i", long: "interval-ms", default: "1000", help: "Refresh interval in milliseconds (100 to 60000)")
     interval_ms: u64
     @cli.Command(short: "n", help: "Stop after N intervals (default runs until Ctrl+C)")
@@ -64,6 +66,10 @@ priv fn monitor(options: Options, sort: ProcessSort, move alarms: AlertMonitor)
     needs { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses,
         WindowsGpu, WindowsGpuCounters, WindowsConsole, WindowsSqlite, ui.WindowHost, std.Unsafe, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, HistoryError, DashboardError } {
+    if options.replay is .Some(path) {
+        replay_dashboard(path)?
+        return
+    }
     if options.history is .Some(path) && options.history_last is .Some(count) {
         show_history(path, count)?
         return
@@ -180,6 +186,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
             return 2
         }
         let alarms = configure_alerts(options)?
+        if options.replay is .Some(path) {
+            if !options.gui || path.trim().is_empty() || path == ":memory:" || path.starts_with("file:")
+                || options.history.is_some() || options.count.is_some() || !alarms.limits.is_empty()
+                || options.interval_ms != 1000 || options.top != 5 || options.sort != "cpu"
+                || options.cores != "auto" || options.gpu != "on" {
+                std.sys.Stdio.eprintln("Use --gui --replay FILE with a local SysMon database and no live monitoring options")
+                return 2
+            }
+        }
         provide { std.Unsafe } {
             provide { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork,
                 WindowsProcesses, WindowsGpu, WindowsGpuCounters, WindowsConsole, WindowsSqlite, ui.WindowHost } {

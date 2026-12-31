@@ -3,8 +3,20 @@ namespace sysmon
 @derive(Copy, Eq)
 priv enum ChartMetric { Cpu, Memory, Gpu, Disk }
 
-// Only the latest snapshot owns process names, device metadata and alerts.
+// The CLI's 60-reading CPU average stays independent of the chart buffer.
+priv const CHART_LIMIT: u64 = 3600
+
+// Keep only the currently displayed process table and alert details.
 priv struct ChartPoint {
+    id: i64 = 0
+    utc_ms: i64 = 0
+    at_ms: u64 = 0
+    gap: bool = false
+    alerts: u64 = 0
+    cpu_detail: str = "Overall utilization"
+    memory_detail: str = "Unavailable"
+    gpu_detail: str = "Disabled"
+    disk_detail: str = "No capacity data"
     cpu: Option<f64> = .None
     memory: Option<f64> = .None
     gpu: Option<f64> = .None
@@ -20,14 +32,20 @@ priv struct Dashboard {
     selected: ChartMetric = .Cpu
     row: Option<HistorySample> = .None
     points: std.VecDeque<ChartPoint>
-    gpu_detail: str = "Measuring"
-    disk_detail: str = "Measuring"
+    range_ms: u64 = 60_000
+    cursor: Option<u64> = .None
+    pinned_end: u64 = 0
+    fit: bool = false
+    replay: bool = false
+    page: u64 = 0
+    older: bool = false
+    shown_id: i64 = 0
 }
 
 priv fn new_dashboard(ms: u64, sort: ProcessSort, recording: bool) -> Dashboard {
     Dashboard {
         initial_ms: ms, interval_ms: ms, sort, recording,
-        points: std.VecDeque.with_capacity<ChartPoint>(HISTORY_SIZE),
+        points: std.VecDeque.with_capacity<ChartPoint>(CHART_LIMIT),
     }
 }
 
@@ -56,37 +74,73 @@ priv fn chart_value(point: ChartPoint, metric: ChartMetric) -> Option<f64> {
     }
 }
 
-priv fn update_dashboard(mut state: Dashboard, move row: HistorySample) {
-    let point = ChartPoint { cpu: row.cpu_percent }
-    if row.memory is .Some(m) { point.memory = .Some(m.percent) }
-    state.disk_detail = "No capacity data"
+priv fn valid_usage(value: f64) -> bool {
+    value >= 0.0 && value <= 100.0
+}
+
+priv fn chart_point(row: HistorySample, id: i64, utc_ms: i64) -> ChartPoint {
+    let point = ChartPoint { id, utc_ms, alerts: row.alerts.len() }
+    if row.cpu_percent is .Some(cpu) && valid_usage(cpu) { point.cpu = .Some(cpu) }
+    if row.cores is .Some(cores) { point.cpu_detail = "${cores.len()} logical processors" }
+    if row.memory is .Some(m) && valid_usage(m.percent) {
+        point.memory = .Some(m.percent)
+        point.memory_detail = "${gib(m.used, 1)} of ${gib(m.total, 1)} GiB"
+    }
     if row.disks is .Some(disks) {
         for disk in disks {
-            if disk.capacity is .Some(d) && d.percent > (point.disk ?? -1.0) {
+            if disk.capacity is .Some(d) && valid_usage(d.percent) && d.percent > (point.disk ?? -1.0) {
                 point.disk = .Some(d.percent)
-                state.disk_detail = "${disk.drive}   ${gib(d.available, 1)} GiB available"
+                point.disk_detail = "${disk.drive}   ${gib(d.available, 1)} GiB available"
             }
         }
     }
-    state.gpu_detail = if row.issues.contains("gpu") { "Unavailable" } else { "Disabled" }
+    point.gpu_detail = if row.issues.contains("gpu") { "Unavailable" } else { "Disabled" }
     if row.gpus is .Some(gpus) {
-        state.gpu_detail = if gpus.is_empty() { "No adapters" } else { "No engine data" }
+        point.gpu_detail = if gpus.is_empty() { "No adapters" } else { "No engine data" }
         for gpu in gpus {
-            if gpu.percent is .Some(value) && value > (point.gpu ?? -1.0) {
+            if gpu.percent is .Some(value) && valid_usage(value) && value > (point.gpu ?? -1.0) {
                 point.gpu = .Some(value)
-                state.gpu_detail = fit_label(gpu.adapter.name, 24)
+                point.gpu_detail = fit_label(gpu.adapter.name, 24)
             }
         }
     }
     if row.network is .Some(links) {
         for link in links {
-            if link.rates is .Some(r) {
+            if link.rates is .Some(r) && r.download >= 0.0 && r.upload >= 0.0 {
                 let total = point.network ?? TransferRates { download: 0.0, upload: 0.0 }
-                point.network = .Some(TransferRates { download: total.download + r.download, upload: total.upload + r.upload })
+                let download = total.download + r.download
+                let upload = total.upload + r.upload
+                if std.f64.is_finite(download) && std.f64.is_finite(upload) {
+                    point.network = .Some(TransferRates { download, upload })
+                }
             }
         }
     }
-    if state.points.len() == HISTORY_SIZE { let _ = state.points.pop_front() }
+    point
+}
+
+priv fn append_point(mut state: Dashboard, move point: ChartPoint, interval_ms: u64) {
+    if state.points.back() is .Some(prev) {
+        // Preserve insertion order across clock corrections. Never draw a
+        // connecting line across a reset, suspend or long recording break.
+        let delta = point.utc_ms - prev.utc_ms
+        let step = if interval_ms >= 100 && interval_ms <= 60_000 { interval_ms } else { 1000 }
+        let elapsed = if delta > 0 { delta.to_u64() } else { step }
+        point.at_ms = prev.at_ms + elapsed
+        point.gap = delta <= 0 || elapsed > 3 * step
+    }
+    if state.points.len() == CHART_LIMIT {
+        let _ = state.points.pop_front()
+        if state.cursor is .Some(index) {
+            state.cursor = .Some(if index > 0 { index - 1 } else { 0 })
+            if state.pinned_end > 0 { state.pinned_end -= 1 }
+        }
+    }
     state.points.push_back(move point)
+}
+
+priv fn update_dashboard(mut state: Dashboard, move row: HistorySample) {
+    let stamp = std.time.parse_rfc3339(row.recorded_utc) ?? std.time.Timestamp { ns: 0 }
+    append_point(mut state, chart_point(row, 0, stamp.ns / 1_000_000), row.interval_ms)
     state.row = .Some(move row)
 }

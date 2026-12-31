@@ -1,0 +1,88 @@
+namespace sysmon
+
+test "replay pages stay anchored while recording and inspection restores the selected snapshot" {
+    provide { std.Unsafe, std.sys.SystemEnv, std.sys.SystemFs, WindowsSqlite } {
+        let dir = std.r#test.TempDir.with_prefix("replay")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "recording 雪.db")
+        let writer = open_writer(path, 10)?
+        defer close_writer(move writer)
+        for i in 1..=5 {
+            let row = example_history("2026-01-01T00:00:0$i.125Z")
+            row.cpu_percent = .Some(i.to_f64())
+            row.process_count = .Some(i * 100)
+            if i == 4 { row.alerts.push(test_alert(.Raised)) }
+            save_history(writer, row)?
+        }
+        let reader = sqlite_open(path, true)?
+        defer sqlite_close(reader)
+        history_schema(reader, false)?
+        let ceiling = sqlite_scalar(reader, c"SELECT max(id) FROM samples")?
+        let state = new_dashboard(1000, .Cpu, false)
+        state.replay = true
+        load_replay_page(mut state, reader, ceiling, 2)?
+        assert state.points.len() == 2 && state.older && state.shown_id == 5
+        assert state.points.front() is .Some(p) && p.id == 4 && p.alerts == 1
+        assert !sync_replay(mut state, reader)?
+        inspect_sample(mut state, 0)
+        assert sync_replay(mut state, reader)?
+        assert state.row is .Some(r) && r.cpu_percent == .Some(4.0) && r.process_count == .Some(400)
+        assert state.row is .Some(r) && r.alerts.len() == 1 && r.alerts[0].status == .Raised
+        assert chart_time(state, 0, true) == "2026-01-01  00:00:04.125 UTC"
+        save_history(writer, example_history("2026-01-01T00:00:06Z"))?
+        let cmds = dash_update(mut state, .Older, ui.Cmds.new<DashMsg>())
+        load_replay_page(mut state, reader, ceiling, 2)?
+        assert state.cursor.is_none() && state.shown_id == 3 && state.older
+        cmds = dash_update(mut state, .Older, move cmds)
+        load_replay_page(mut state, reader, ceiling, 2)?
+        assert state.points.len() == 1 && state.shown_id == 1 && !state.older
+        let _ = dash_update(mut state, .Newer, move cmds)
+        load_replay_page(mut state, reader, ceiling, 2)?
+        assert state.shown_id == 3
+        let v = ui.View.empty<DashMsg>(600.0, 500.0)
+        dash_draw(state, mut v)
+        v.finish_build()
+        assert v.node_count() > 0
+        assert sqlite_scalar(reader, c"SELECT count(*) FROM samples")? == 6
+    }
+}
+
+test "replay fails explicitly for empty history malformed timestamps and expired rows" {
+    provide { std.Unsafe, WindowsSqlite } {
+        let writer = open_writer(":memory:", 2)?
+        defer close_writer(move writer)
+        let state = new_dashboard(1000, .Cpu, false)
+        assert (try load_replay_page(mut state, writer.db, 1, 2)).is_err()
+        save_history(writer, example_history("unknown"))?
+        assert (try load_replay_page(mut state, writer.db, 1, 2)).is_err()
+        save_history(writer, example_history("2026-01-01T00:00:11Z"))?
+        save_history(writer, example_history("2026-01-01T00:00:12Z"))?
+        load_replay_page(mut state, writer.db, 3, 2)?
+        inspect_sample(mut state, 0)
+        save_history(writer, example_history("2026-01-01T00:00:13Z"))?
+        assert (try sync_replay(mut state, writer.db)).is_err()
+    }
+}
+
+test "replay CLI refuses writing or sampling options and never creates a missing database" {
+    provide { std.Unsafe, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("replay_cli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "missing.db")
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test } {
+            for args in [["--history", "other.db"], ["--count", "1"], ["--top", "1"], ["--alert-cpu", "1"]] {
+                std.sys.Env.Test.clear_args()
+                for arg in ["--gui", "--replay", path.clone(), args[0].clone(), args[1].clone()] {
+                    std.sys.Env.Test.push_arg(arg)
+                }
+                assert main() == 2
+            }
+            std.sys.Env.Test.clear_args()
+            for arg in ["--replay", path.clone()] { std.sys.Env.Test.push_arg(arg) }
+            assert main() == 2
+            std.sys.Env.Test.push_arg("--gui")
+            assert main() == 1
+            assert !std.sys.Fs.exists(path)? && std.sys.Clock.Test.reading() == 0
+        }
+    }
+}

@@ -31,7 +31,7 @@ test "dashboard projects the same frame as history and keeps zero distinct from 
     update_dashboard(mut state, move missing)
     assert state.points.back() is .Some(p) && p.cpu.is_none() && p.memory.is_none() && p.network.is_none()
     assert state.points.back() is .Some(p) && p.disk.is_none() && p.gpu.is_none()
-    assert state.gpu_detail == "Disabled" && state.disk_detail == "No capacity data"
+    assert metric_detail(state, .Gpu) == "Disabled" && metric_detail(state, .Disk) == "No capacity data"
 }
 
 test "dashboard selects the fullest disk and busiest GPU and sums only known interface rates" {
@@ -51,21 +51,22 @@ test "dashboard selects the fullest disk and busiest GPU and sums only known int
     missing.rates = .None
     frame.network = .Ok([test_network_reading(), move missing, move second])
     update_dashboard(mut state, history_sample(move frame, "now", 1000, 0))
-    assert state.disk_detail.starts_with("X:") && state.gpu_detail == "Graphics B"
+    assert metric_detail(state, .Disk).starts_with("X:") && metric_detail(state, .Gpu) == "Graphics B"
     assert state.points.back() is .Some(p) && chart_value(p, .Disk) == .Some(90.0) && chart_value(p, .Gpu) == .Some(80.0)
     assert state.points.back() is .Some(p) && p.network is .Some(r) && r.download == 3072.0 && r.upload == 100.0
 }
 
 test "dashboard evicts old points and replaces the latest snapshot" {
     let state = new_dashboard(1000, .Cpu, false)
-    for i in 0..=HISTORY_SIZE {
-        let row = example_history("$i")
-        row.cpu_percent = .Some(i.to_f64())
-        update_dashboard(mut state, move row)
+    for i in 0..CHART_LIMIT {
+        append_point(mut state, ChartPoint { cpu: .Some(i.to_f64()), utc_ms: i.to_i64() * 1000 }, 1000)
     }
-    assert state.points.len() == HISTORY_SIZE
+    inspect_sample(mut state, 2)
+    update_dashboard(mut state, example_history("2026-01-01T00:00:00Z"))
+    assert state.points.len() == CHART_LIMIT
     assert state.points.front() is .Some(p) && p.cpu == .Some(1.0)
-    assert state.row is .Some(r) && r.recorded_utc == "$HISTORY_SIZE"
+    assert state.cursor == .Some(1)
+    assert state.row is .Some(r) && r.recorded_utc == "2026-01-01T00:00:00Z"
 }
 
 test "dashboard controls keep the selected metric and cycle back to a custom interval" {
@@ -91,15 +92,28 @@ test "dashboard waits only for the remaining interval and handles late or backwa
 test "dashboard plots leave gaps at missing samples and fit the native canvas budget" {
     let size = ui.Size.new(480.0, 160.0)
     let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, size.w, size.h), 0)
+    let state = new_dashboard(1000, .Cpu, false)
     let gap: Vec<Option<f64>> = [.Some(0.0), .None, .Some(100.0), .Some(50.0)]
-    plot_series(mut c, gap, size, 100.0, color(MINT), true)
+    for i in 0..gap.len() {
+        append_point(mut state, ChartPoint { cpu: gap[i], utc_ms: i.to_i64() * 1000 }, 1000)
+    }
+    let window = chart_window(state)
+    let area = plot_area(state, window, size, ChartScale {})
+    plot_series(mut c, build_series(state, window, .Usage(.Cpu)), area, color(MINT), true)
     assert c.tri_len() == 2
-    let full: Vec<Option<f64>> = []
-    for i in 0..HISTORY_SIZE { full.push(.Some(i.to_f64())) }
+    let all = new_dashboard(100, .Cpu, false)
+    all.range_ms = 0
+    for i in 0..CHART_LIMIT {
+        append_point(mut all, ChartPoint { cpu: .Some((i % 101).to_f64()), utc_ms: i.to_i64() * 100, alerts: 1 }, 100)
+    }
     let chart = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, size.w, size.h), 0)
+    let wide = chart_window(all)
+    let full = build_series(all, wide, .Usage(.Cpu))
     chart_grid(mut chart, size, 4)
-    plot_series(mut chart, full, size, 100.0, color(MINT), true)
-    assert chart.tri_len() == (HISTORY_SIZE - 1) * 2 && chart.dropped() == 0
+    plot_series(mut chart, full, plot_area(all, wide, size, ChartScale {}), color(MINT), true)
+    alert_marks(mut chart, all, wide, size.w)
+    assert full.count == CHART_LIMIT && full.vertices.len() <= 64
+    assert chart.tri_len() == (full.vertices.len() - 1) * 2 && chart.dropped() == 0
 }
 
 test "dashboard builds wide and compact views without opening a Windows host" {
@@ -122,8 +136,8 @@ test "dashboard chart coordinates stay in bounds for valid percentages" (seed: u
     let count = t.uint_span(1, HISTORY_SIZE)
     let index = t.uint_span(0, count - 1)
     let value = t.uint_span(0, 10000).to_f64() / 100.0
-    let x = graph_x(index, count, 480.0)
-    let y = graph_y(value, 100.0, 160.0)
+    let x = graph_x(index, count - 1, 480.0)
+    let y = graph_y(value, ChartScale {}, 160.0)
     assert x >= 4.0 && x <= 476.0
     assert y >= 4.0 && y <= 156.0
 }

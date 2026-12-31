@@ -1,0 +1,85 @@
+namespace sysmon
+
+@derive(Copy)
+priv struct ChartWindow {
+    first: u64 = 0
+    last: u64 = 0
+    cursor: u64 = 0
+    start_ms: u64 = 0
+    span_ms: u64 = 0
+}
+
+priv fn last_index(state: Dashboard) -> u64 {
+    if state.points.len() == 0 { return 0 }
+    state.points.len() - 1
+}
+
+priv fn point_time(state: Dashboard, i: u64) -> u64 {
+    if state.points.get(i) is .Some(p) { return p.at_ms }
+    0
+}
+
+// Binary search also supports highly uneven sampling rates.
+priv fn first_at(state: Dashboard, target: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = last_index(state)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if point_time(state, mid) < target { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn chart_window(state: Dashboard) -> ChartWindow {
+    let last = if state.cursor.is_some() { state.pinned_end } else { last_index(state) }
+    let end = point_time(state, last)
+    let first = if state.range_ms == 0 || state.range_ms >= end { 0 } else { first_at(state, end - state.range_ms) }
+    let start_ms = point_time(state, first)
+    ChartWindow { first, last, cursor: state.cursor ?? last, start_ms, span_ms: end - start_ms }
+}
+
+priv fn nearest_sample(state: Dashboard, window: ChartWindow, ratio: f32) -> u64 {
+    if window.span_ms == 0 || ratio >= 1.0 { return window.last }
+    if ratio <= 0.0 { return window.first }
+    let target = window.start_ms + (window.span_ms.to_f64() * ratio.to_f64()).to_u64()
+    let i = first_at(state, target)
+    if i > window.first && target - point_time(state, i - 1) < point_time(state, i) - target { return i - 1 }
+    i
+}
+
+// Pin both ends while scrubbing. Live collectors and recording keep running.
+priv fn inspect_sample(mut state: Dashboard, i: u64) {
+    if i >= state.points.len() { return }
+    let window = chart_window(state)
+    state.cursor = .Some(i)
+    state.pinned_end = window.last
+    if i > window.last { state.pinned_end = i }
+    if i < window.first {
+        let limit = point_time(state, i) + state.range_ms
+        let end = first_at(state, limit)
+        state.pinned_end = if end > i && point_time(state, end) > limit { end - 1 } else { end }
+    }
+}
+
+priv fn step_cursor(mut state: Dashboard, forward: bool) {
+    let i = state.cursor ?? last_index(state)
+    if forward {
+        if i < last_index(state) { inspect_sample(mut state, i + 1) }
+    } else if i > 0 { inspect_sample(mut state, i - 1) }
+}
+
+priv fn select_range(mut state: Dashboard, ms: u64) {
+    state.range_ms = ms
+    if state.cursor is .Some(i) && chart_window(state).first > i { state.pinned_end = i }
+    if ms == 0 { state.pinned_end = last_index(state) }
+}
+
+priv fn chart_time(state: Dashboard, i: u64, full: bool) -> str {
+    let .Some(p) = state.points.get(i) else { return "Measuring" }
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: p.utc_ms * 1_000_000 })
+    let clock = stamp[11..19]
+    if !full { return "$clock" }
+    let millis = (p.utc_ms % 1000 + 1000) % 1000
+    let digits = "${1000 + millis}"
+    "${stamp[..10]}  $clock.${digits[1..]} UTC"
+}

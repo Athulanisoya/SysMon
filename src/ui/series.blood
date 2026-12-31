@@ -1,0 +1,109 @@
+namespace sysmon
+
+@derive(Copy, Eq)
+priv enum ChartSeries { Usage(ChartMetric), Download, Upload }
+
+@derive(Copy)
+priv struct Vertex {
+    offset: u64
+    value: f64
+    run: u64
+}
+
+priv struct Series {
+    vertices: Vec<Vertex> = []
+    count: u64 = 0
+    low: f64 = 0.0
+    high: f64 = 0.0
+    peak_index: u64 = 0
+    mean: f64 = 0.0
+    selected: Option<f64> = .None
+}
+
+priv fn series_value(point: ChartPoint, series: ChartSeries) -> Option<f64> {
+    match series {
+        .Usage(metric) => chart_value(point, metric),
+        .Download => if point.network is .Some(r) { .Some(r.download) } else { .None },
+        .Upload => if point.network is .Some(r) { .Some(r.upload) } else { .None },
+    }
+}
+
+priv fn push_vertex(mut vertices: Vec<Vertex>, vertex: Vertex) {
+    if vertices.is_empty() || vertices[vertices.len() - 1].offset < vertex.offset {
+        vertices.push(vertex)
+    }
+}
+
+priv fn emit_extremes(mut vertices: Vec<Vertex>, low: Vertex, high: Vertex) {
+    if low.offset < high.offset {
+        push_vertex(mut vertices, low)
+        push_vertex(mut vertices, high)
+    } else {
+        push_vertex(mut vertices, high)
+        push_vertex(mut vertices, low)
+    }
+}
+
+// Two endpoints and at most two extrema per time bucket fit the native
+// canvas's 128 triangles. Statistics and inspection use every raw reading.
+priv fn build_series(state: Dashboard, window: ChartWindow, source: ChartSeries) -> Series {
+    let data = Series {}
+    let dense = window.last - window.first >= 64
+    let run: u64 = 0
+    let bucket: u64 = 0
+    let tail = Vertex { offset: 0, run: 0, value: 0.0 }
+    let low = tail
+    let high = tail
+    for i in window.first..=window.last {
+        let .Some(point) = state.points.get(i) else { continue }
+        let .Some(value) = series_value(point, source) else {
+            run += 1
+            continue
+        }
+        if point.gap { run += 1 }
+        if i == window.cursor { data.selected = .Some(value) }
+        if data.count == 0 || value < data.low { data.low = value }
+        if data.count == 0 || value > data.high {
+            data.high = value
+            data.peak_index = i
+        }
+        data.count += 1
+        data.mean += (value - data.mean) / data.count.to_f64()
+        let offset = point.at_ms - window.start_ms
+        tail = Vertex { offset, value, run }
+        if !dense {
+            data.vertices.push(tail)
+            continue
+        }
+        let slot = offset * 31 / (window.span_ms + 1)
+        if data.count == 1 || slot != bucket {
+            if data.count == 1 { data.vertices.push(tail) }
+            else { emit_extremes(mut data.vertices, low, high) }
+            bucket = slot
+            low = tail
+            high = tail
+        } else {
+            if value < low.value { low = tail }
+            if value >= high.value { high = tail }
+        }
+    }
+    if dense && data.count > 0 {
+        emit_extremes(mut data.vertices, low, high)
+        push_vertex(mut data.vertices, tail)
+    }
+    data
+}
+
+@derive(Copy)
+priv struct ChartScale {
+    bottom: f64 = 0.0
+    top: f64 = 100.0
+}
+
+priv fn usage_scale(data: Series, fit: bool) -> ChartScale {
+    if !fit || data.count == 0 { return ChartScale {} }
+    let pad = 0.5 + (data.high - data.low) * 0.08
+    let bottom = if data.low > pad { data.low - pad } else { 0.0 }
+    let top = if data.high + pad < 100.0 { data.high + pad } else { 100.0 }
+    ChartScale { bottom, top }
+}

@@ -1,8 +1,8 @@
 # SysMon for Windows
 
-**Phase 4A · Native Windows dashboard**
+**Phase 4B · Real-time graphs and historical visualization**
 
-SysMon shows overall and per-logical-processor CPU usage, memory, GPU load and memory, available GPU temperatures, disks, network traffic and the five busiest Windows processes. It refreshes once per second by default. Use `--sort memory` to find the largest working sets. Use [resource alerts](#resource-usage-alerts) to flag sustained high usage. Enable [local SQLite history](#historical-metric-recording) to review earlier intervals. Run `SysMon.exe --gui` for the [native dashboard](#native-dashboard) or omit `--gui` for the terminal. Both use the same Blood collectors and Windows APIs.
+SysMon shows overall and per-logical-processor CPU usage, memory, GPU load and memory, available GPU temperatures, disks, network traffic and the five busiest Windows processes. It refreshes once per second by default. Use `--sort memory` to find the largest working sets. Use [resource alerts](#resource-usage-alerts) to flag sustained high usage. Enable [local SQLite history](#historical-metric-recording) to review earlier intervals. Run `SysMon.exe --gui` for the [native dashboard](#native-dashboard) or omit `--gui` for the terminal. Both use the same Blood collectors and Windows APIs. [Inspect a live timeline](#inspect-a-live-or-recorded-graph) or [browse an existing recording](#replay-sqlite-history) without starting collection.
 
 ## Run the monitor
 
@@ -35,6 +35,7 @@ This illustrative example uses `--cores all --interval-ms 250 --top 2` on a four
 | Option | Meaning |
 | --- | --- |
 | `--gui` | Open the native Windows dashboard. Use with live options, including `--history` and `--count`. Incompatible with `--history-last`. |
+| `--replay FILE` | Open a recorded SysMon database read-only. Requires `--gui`. Use separately from live collection, recording and JSON export. |
 | `-i`, `--interval-ms` | Milliseconds between samples, from 100 to 60000 inclusive. Default 1000. |
 | `-n`, `--count` | Stop after a positive number of intervals. Omit for continuous monitoring. The baseline is excluded. Missing intervals count toward the limit. |
 | `--cores` | `auto` (default) fits the grid to the terminal and shows the busiest logical processor if space is tight. `all` shows every logical processor, scrolling if necessary. `off` skips the logical processor query. |
@@ -75,13 +76,48 @@ Open the live window from PowerShell in the project root after the [build](#buil
 
 **Using the window**
 
-- The first frame says **Measuring** while the rate counters acquire a second reading. Once live, select **CPU**, **Memory**, **GPU** or **Disk** to change the large graph. Each card shows the current value. The border identifies the selected series.
+- The first frame says **Measuring** while the rate counters acquire a second reading. Once live, select **CPU**, **Memory**, **GPU** or **Disk** to change the large graph. Each card shows the value at the selected time. The border identifies the selected series.
 - CPU uses the existing overall CPU measurement. Memory shows physical RAM in use. GPU shows the highest available engine utilization across adapters. Disk shows capacity used on the fullest readable drive. The leading GPU or drive can change between samples.
-- The large graph spans 0–100%. The network panel uses a shared scale for download and upload, adjusted to the largest displayed rate. It sums interfaces with valid rates, so a VPN and its physical link may count the same traffic twice. `N/A` and gaps indicate missing data. Zero is a valid reading.
-- Both charts keep the last 60 samples in this session. The newest reading is at the right. Equal horizontal steps represent successive samples even if their elapsed times differ. Opening the window starts an empty graph, including when appending to a database.
+- The large graph starts at 0–100%. The network panel uses a shared scale for download and upload, adjusted to the largest displayed rate. It sums interfaces with valid rates, so a VPN and its physical link may count the same traffic twice. `N/A` and gaps indicate missing data. Zero is a valid reading.
+- Both graphs use [elapsed time and a shared cursor](#inspect-a-live-or-recorded-graph). The newest reading appears on the right.
 - **Refresh** cycles through 500, 1000, 2000 and 5000 ms and any custom starting interval. **Sort by** switches the top processes between CPU share and working set on the next sample. Sorting also changes which process rows are retained in SQLite. `--top 0` disables this panel's collector.
 - Resize below 900 logical pixels for two columns of cards and stacked charts. Scroll the body to see additional processes and alerts. The compact table keeps name, PID, CPU and working set. Use **Esc** or close the window to stop. `--count` closes it after the requested number of samples.
 - Use the same [alert options](#resource-usage-alerts) as the CLI. The window shows alert states and stderr reports transitions. Recording is opt-in with `--history`. Read existing rows separately with `--history-last`.
+
+### Inspect a live or recorded graph
+
+Select **1 min**, **5 min**, **15 min**, **1 hr** or **All**. Both graphs share the same time window. Live mode starts at one minute. Replay starts at **All** on the newest page. The graph spans the available readings in that range. A shorter recording fills the graph, with its actual start and end times shown in UTC.
+
+| Control | Effect |
+| --- | --- |
+| Click or drag either graph | Inspect the nearest raw sample. Both cursors, the four resource cards, the selected value and the network rates follow that sample. |
+| **Fit** | Switch the main graph between 0–100% and a padded range around the visible values. The axis label shows the new bounds. |
+| **Peak** | Jump to the first occurrence of the highest value in the visible range. |
+| **‹** or **›**, Left or Right arrow | Move one saved reading at a time, shifting the range when you step past its edge. |
+| **Hold** | Hold the live charts on the newest reading while sampling, alert evaluation and recording continue. Live processes and alerts stay current. |
+| **Home**, **End** | Inspect the first retained reading, or follow the newest one. **Go live** and **Latest** also return to the newest reading. |
+| **Older** and **Newer** | Browse adjacent pages in replay when the recording spans more than one page. |
+
+The resource graph reports how many readings were valid. Min, average and peak use every valid reading in the range. Each sample has equal weight in the average. An amber mark above the graph identifies a sample with alert information. Gaps separate unavailable readings, clock resets and pauses longer than three requested intervals. A backward or repeated timestamp advances one requested interval for plotting, preserving insertion order. The selected timestamp still shows the original UTC time to millisecond precision.
+
+### Replay SQLite history
+
+To inspect a spike after a session ends, choose a fresh database path and run both commands from the project root. The first records 80 samples in about 20 seconds. The second opens the recording in the dashboard.
+
+```powershell
+.\build\SysMon.exe --gui --history .\build\session.db --interval-ms 250 --count 80 --alerts
+.\build\SysMon.exe --gui --replay .\build\session.db
+```
+
+Replay uses a read-only SQLite connection and starts no live collectors. Select **Peak** to see the processes and alerts saved at that instant. Process details are limited to the ranks retained by the original `--top` and `--sort` settings. Alerts reflect the original rules. To export JSON, continue using `--history FILE --history-last N` without `--gui`.
+
+The live buffer and each replay page hold up to 3,600 samples. At one reading per second that is about an hour, or six minutes at 100 ms. **All** covers the current buffer or page. Opening a live session starts empty even when appending to an existing database. As old points expire, a held cursor at the oldest point advances to the first available reading. Replay pins the newest row ID at open. Reopen to see later writes. If another writer prunes a selected row, SysMon reports its expiry. Page loading is synchronous, so very large process lists can delay a page change.
+
+### How Blood draws the timeline
+
+- **Time and selection.** `std.time.parse_rfc3339` converts the recorded timestamp to an instant. The model uses elapsed milliseconds for horizontal spacing. Binary search locates the range boundary and the closest reading under the pointer.
+- **Bounded drawing.** `Series` keeps statistics for the full window. For more than 64 samples, the renderer retains the endpoints and the minimum and maximum in each of 31 time buckets, in timestamp order. Up to 64 vertices cost at most 126 fill triangles on the native canvas. A run number prevents a line from crossing missing data. The selected dot comes directly from the raw reading and can sit off the simplified line.
+- **Ownership and effects.** Each decoded row moves into the model. Only the displayed snapshot retains its full process and alert lists. The draw functions borrow data. The replay loop handles `WindowsSqlite`, refreshes the selected row by ID and uses `defer` to release the connection and statements. Read failures propagate as `HistoryError` through `?`.
 
 ### Framework investigation and Blood concepts
 
@@ -89,7 +125,7 @@ Blood 0.0.26 ships a [first-party UI package](https://github.com/anomalyco/blood
 
 - **Packages and effects.** [package.lock](package.lock) pins the ten resolved packages. The [manifest](package.blood) grants `ui` native FFI and the specific live resize callback `blood_ui_live_relayout_cb`. Only the window loop and presentation need `ui.WindowHost`. A failed window open propagates as `DashboardError` and exits with code 1. Run without `--gui` for the terminal.
 - **State and messages.** `ui.View<DashMsg>` describes the controls. The `DashMsg` enum lists the events and `match` handles each one. The draw function borrows the model. The update function takes `mut state` to change selection, cadence or sorting. Neither calls Windows collectors.
-- **Ownership.** Once per interval, `sample_system` collects the readings and `evaluate_alerts` checks all processes before the top list is trimmed. `history_sample` consumes the frame with `move`. The optional SQLite writer borrows that row, then the dashboard takes ownership. A bounded `std.VecDeque` stores only chart values. `Option<f64>` keeps missing measurements distinct from zero.
+- **Ownership.** Once per interval, `sample_system` collects the readings and `evaluate_alerts` checks all processes before the top list is trimmed. `history_sample` consumes the frame with `move`. The optional SQLite writer borrows that row, then the dashboard takes ownership. A bounded `std.VecDeque` stores the chart values and card details. `Option<f64>` keeps missing measurements distinct from zero.
 - **Timing and cleanup.** The host waits for input or the remaining monotonic interval. Repaints can use the latest snapshot without taking a new sample. `defer` closes the window, GPU query and writer on normal exit and propagated failures. Collection and SQLite writes are synchronous. A slow query or busy database can delay window input. Each collector retains its own timestamp.
 
 ## Build and verify
@@ -100,7 +136,7 @@ Use PowerShell 7 beside [package.blood](package.blood). If a terminal predates t
 $env:Path = "$env:LOCALAPPDATA\Programs\Blood-0.0.26\bin;$env:ProgramFiles\LLVM\bin;$env:Path"
 ```
 
-The following commands stop on the first failed build step. Expect 131 tests per suite, 1,024 generated cases each for overall CPU, logical CPU, GPU, RAM, disk, network, process, history, alerts and dashboard chart coordinates, a successful check and three combined readings. Lint exits successfully with one advisory about the size of the native network row. The network section explains why.
+The following commands stop on the first failure. Each suite runs 140 tests. The 11,264 additional property cases cover overall CPU, logical CPU, GPU, RAM, disk, network, process, history, alerts, chart coordinates and peak preservation. The executable then prints three combined readings. Lint exits successfully with one advisory about the size of the native network row. The network section explains why.
 
 ```powershell
 New-Item -ItemType Directory -Force -Path .\build | Out-Null
@@ -113,6 +149,7 @@ blood pkg fetch --frozen &&
     blood test --engine vm --seeds 1024 -k 'history process retention' &&
     blood test --engine vm --seeds 1024 -k 'alert transitions require' &&
     blood test --engine vm --seeds 1024 -k 'dashboard chart coordinates' &&
+    blood test --engine vm --seeds 1024 -k 'timeline reduction' &&
     blood check &&
     blood lint &&
     blood build sysmon.main --target x86_64-pc-windows-msvc -o .\build\SysMon.exe &&
@@ -425,6 +462,9 @@ All files share `namespace sysmon`. Sibling `*_tests.blood` files are omitted fr
 | [src/ui/dashboard.blood](src/ui/dashboard.blood) | Open the window, handle messages, schedule samples and present each scene. | [Window options, controls and waiting](src/ui/dashboard_tests.blood) |
 | [src/ui/dashboard_model.blood](src/ui/dashboard_model.blood) | Select device values, sum rates and bound the session history. | [Missing data, aggregation and eviction](src/ui/dashboard_tests.blood) |
 | [src/ui/components.blood](src/ui/components.blood) and [panels](src/ui/panels.blood) | Draw cards, controls, alerts and a responsive process table. | [Headless view builds](src/ui/dashboard_tests.blood) |
+| [src/ui/timeline.blood](src/ui/timeline.blood) | Select timestamp ranges, nearest points and held cursors. | [Ranges, navigation and clock resets](src/ui/timeline_tests.blood) |
+| [src/ui/series.blood](src/ui/series.blood) | Compute exact statistics and reduce the number of plotted points. | [Extrema, scale bounds and missing values](src/ui/timeline_tests.blood) |
+| [src/ui/replay.blood](src/ui/replay.blood) | Load a read-only page and retrieve the snapshot at the cursor. | [Concurrent recording, paging, invalid data and CLI options](src/ui/replay_tests.blood) |
 | [src/ui/charts.blood](src/ui/charts.blood) | Plot the selected resource and the interface rates with Blood canvas drawing commands. | [Geometry, gaps and canvas limits](src/ui/dashboard_tests.blood) |
 | [src/platform/windows/cpu_windows.blood](src/platform/windows/cpu_windows.blood) | Declare the Windows ABI and convert each [FILETIME](https://learn.microsoft.com/en-us/windows/win32/api/minwinbase/ns-minwinbase-filetime) to a 64-bit tick count. | [Windows calls and word boundaries](src/platform/windows/cpu_windows_tests.blood) |
 | [src/platform/windows/memory_windows.blood](src/platform/windows/memory_windows.blood) | Define the SDK structure and call `GlobalMemoryStatusEx`. | [Structure size, alignment and a live read](src/platform/windows/memory_windows_tests.blood) |
@@ -469,11 +509,17 @@ All files share `namespace sysmon`. Sibling `*_tests.blood` files are omitted fr
 
 ## Live validation
 
+### Real-time graphs and replay checks
+
+On Windows 11 at 150% display scaling, the live dashboard saved 55 samples. Two SQLite reads during a held selection showed that the CPU sampling clock advanced by 972 ms. In a replay of a separate recording, the selected CPU value and first process ID matched the corresponding JSON export.
+
+A generated 3,720-row test database included a 99% CPU peak and 200 missing CPU readings. The newest page showed 3,400 valid values out of 3,600, a visible gap and the 99% peak. Selecting **Peak** moved both cursors to the injected spike at 18:40:00 UTC. **Older** showed the remaining 120 rows. Back on the newest page, **1 min** included 61 one-second samples with both endpoints. The database file hash was identical before and after replay.
+
 ### Native dashboard checks
 
 The Windows 11 x64 build opened a native window at 150% display scaling. Selecting Memory switched the graph and narrowing the window changed the card grid to two columns. A session with SQLite enabled recorded 39 distinct samples. The first 33 used 150 ms and CPU ranking. After using both controls, the next six used 500 ms and memory ranking. Escape and the title-bar close action both returned exit code 0.
 
-To exercise the chart bound and retention, use a new database path in the following example. The low memory threshold intentionally triggers an alert on a typical machine.
+To exercise live alerts and SQLite retention, use a new database path in the following example. The low memory threshold intentionally triggers an alert on a typical machine.
 
 ```powershell
 .\build\SysMon.exe --gui -i 100 -n 68 --gpu off --cores off --top 0 --alert-memory 1 --history .\build\window-test.db --history-limit 64

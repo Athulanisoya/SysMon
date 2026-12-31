@@ -68,6 +68,33 @@ priv fn save_history(writer: HistoryWriter, row: HistorySample) needs { WindowsS
     sqlite_exec(writer.db, c"COMMIT")?
 }
 
+priv fn stored_sample(statement: u64) -> HistorySample needs { WindowsSqlite, std.Unsafe } fails { HistoryError } {
+    let text = sqlite_payload(statement)?
+    std.json.decode<HistorySample>(text) ?? { fail HistoryError { operation: "Invalid stored sample" } }
+}
+
+// Page over row IDs first. Sorting only integer IDs keeps large process
+// lists out of the SQLite sort buffer. The caller finalizes the cursor.
+priv fn history_page(db: u64, ceiling: i64, offset: u64, count: u64) -> u64
+    needs { WindowsSqlite } fails { HistoryError } {
+    let statement = sqlite_prepare(db, c"SELECT sample_json,id FROM samples WHERE id IN (SELECT id FROM samples WHERE id <= ? ORDER BY id DESC LIMIT ? OFFSET ?) ORDER BY id")?
+    errdefer sqlite_finalize(statement)
+    sqlite_check(WindowsSqlite.bind_int(statement, 1, ceiling), "Bind latest sample")?
+    sqlite_check(WindowsSqlite.bind_int(statement, 2, count.to_i64()), "Bind page size")?
+    sqlite_check(WindowsSqlite.bind_int(statement, 3, offset.to_i64()), "Bind page offset")?
+    statement
+}
+
+priv fn history_by_id(db: u64, id: i64) -> HistorySample needs { WindowsSqlite, std.Unsafe } fails { HistoryError } {
+    let statement = sqlite_prepare(db, c"SELECT sample_json FROM samples WHERE id = ?")?
+    defer sqlite_finalize(statement)
+    sqlite_check(WindowsSqlite.bind_int(statement, 1, id), "Bind selected sample")?
+    let status = WindowsSqlite.step(statement)
+    if status == SQLITE_DONE { fail HistoryError { operation: "Sample expired during replay. Reopen the recording." } }
+    if status != SQLITE_ROW { fail HistoryError { operation: "Read selected sample", code: status } }
+    stored_sample(statement)?
+}
+
 // Choose the last N rows by insertion order, even when the wall clock goes
 // backwards. Stream them oldest first without buffering the entire result.
 priv fn show_history(path: str, count: u64) needs { WindowsSqlite, std.Unsafe, std.sys.Stdio }
@@ -82,9 +109,8 @@ priv fn show_history(path: str, count: u64) needs { WindowsSqlite, std.Unsafe, s
         let status = WindowsSqlite.step(statement)
         if status == SQLITE_DONE { return }
         if status != SQLITE_ROW { fail HistoryError { operation: "Read samples", code: status } }
-        let text = sqlite_payload(statement)?
         // Validate before printing, including JSON escapes for control bytes.
-        let sample = std.json.decode<HistorySample>(text) ?? { fail HistoryError { operation: "Invalid stored sample" } }
+        let sample = stored_sample(statement)?
         std.sys.Stdio.write_out("${std.json.encode(sample)}\n")?
     }
 }
