@@ -1,0 +1,55 @@
+namespace sysmon
+
+test "concurrent schedule bounds the input wait and never queues catch-up work" (seed: u64, mut t: std.Tape) {
+    let interval = t.uint_span(100, 60_000)
+    let start = t.uint_span(0, 10_000_000_000)
+    let elapsed = t.uint_span(0, 120_000_000_000)
+    let schedule = LiveSchedule { previous: start }
+    assert live_wait(schedule, start + elapsed, interval) == DELIVERY_POLL_MS
+    assert DELIVERY_POLL_MS > 0 && DELIVERY_POLL_MS <= 16
+    schedule.pending = false
+    let delay = live_wait(schedule, start + elapsed, interval)
+    assert delay <= interval
+    assert (delay == 0) == (elapsed >= interval * 1_000_000)
+    if delay > 0 {
+        let wake = elapsed + delay * 1_000_000
+        assert wake >= interval * 1_000_000 && wake < (interval + 1) * 1_000_000
+    }
+}
+
+test "concurrent pending update preserves the selection and next refresh settings" {
+    provide { std.Unsafe } {
+        provide { WindowsProcesses, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            let state = new_dashboard(250, .Cpu, false)
+            update_dashboard(mut state, example_history("2026-01-01T00:00:00Z"))
+            inspect_sample(mut state, 0)
+            let cmds = dash_update(mut state, .Refresh, ui.Cmds.new<DashMsg>())
+            let _ = dash_update(mut state, .Sort, move cmds)
+            let sample = example_frame()
+            let span = collection_span(sample, 100, true)
+            let row = history_sample(move sample, "2026-01-01T00:00:01Z", 250, 0)
+            accept_frame(mut state, LiveFrame { row, span }, 0)
+            assert state.interval_ms == 500 && state.sort == .Memory
+            assert state.row is .Some(r) && r.interval_ms == 250
+            assert state.points.len() == 2 && state.cursor == .Some(0)
+        }
+    }
+}
+
+test "concurrent dispatch skips pending work and stops when the receiver closes" {
+    let requests = std.sync.Channel.new<SampleRequest>(1)
+    defer std.sync.Channel.release(move requests)
+    let schedule = LiveSchedule {}
+    assert request_if_due(mut schedule, requests, 500_000_000, 100, .Cpu)
+    assert requests.len() == 0
+    schedule.pending = false
+    assert request_if_due(mut schedule, requests, 500_000_000, 100, .Cpu)
+    assert schedule.pending && requests.len() == 1
+    assert requests.try_recv() is .Ok(r) && r.sort == .Cpu && r.interval_ms == 100
+    assert request_if_due(mut schedule, requests, 900_000_000, 250, .Memory)
+    assert requests.len() == 0
+    schedule.pending = false
+    schedule.previous = 500_000_000
+    requests.close()
+    assert !request_if_due(mut schedule, requests, 900_000_000, 250, .Memory)
+}

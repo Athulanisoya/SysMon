@@ -119,53 +119,109 @@ priv fn paint_dashboard(mut window: ui.Window, mut scene: ui.Scene<DashMsg>, mut
     }
 }
 
-// The host owns the event wait. Always drain input, even when a slow collector
-// has already used the interval. Only the outer loop may take a new sample.
-priv fn run_dashboard(options: Options, writer: Option<HistoryWriter>, started: u64, start_ns: u64,
-    mut sampler: CpuSampler, mut logical: CoreSampler, mut baseline: NetworkBaseline,
-    mut graphics: GpuSampler, mut processes: ProcessSampler, mut alarms: AlertMonitor)
-    needs { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses,
-        WindowsGpu, WindowsGpuCounters, WindowsSqlite, ui.WindowHost, std.Unsafe, std.sys.Clock, std.sys.Stdio }
-    fails { HistoryError, DashboardError } {
+// The window, scene and input handling stay on the caller's thread.
+// A pending request replaces the ordinary deadline with a short input
+// wait. When idle the host can still sleep for the full remaining period.
+priv const DELIVERY_POLL_MS: u64 = 8
+
+@derive(Copy)
+priv struct LiveSchedule {
+    previous: u64 = 0
+    pending: bool = true
+}
+
+priv fn live_wait(schedule: LiveSchedule, now: u64, interval_ms: u64) -> u64 {
+    if schedule.pending { return DELIVERY_POLL_MS }
+    dashboard_wait(schedule.previous, now, interval_ms)
+}
+
+priv fn request_if_due(mut schedule: LiveSchedule, requests: std.sync.Channel<SampleRequest>,
+    now: u64, interval_ms: u64, sort: ProcessSort) -> bool {
+    if live_wait(schedule, now, interval_ms) != 0 { return true }
+    let request = SampleRequest { interval_ms, sort }
+    if requests.try_send(request).is_err() { return false }
+    schedule.pending = true
+    true
+}
+
+priv fn accept_frame(mut state: Dashboard, move frame: LiveFrame, previous: u64)
+    needs { WindowsProcesses, std.sys.Clock, std.sys.Stdio } {
+    let LiveFrame { row, span, writing, ready } = move frame
+    if state.profile.enabled {
+        let delivered = std.sys.Clock.now()
+        profile_collection(mut state.profile, span, previous, row.interval_ms)
+        if state.recording { observe_time(mut state.profile.report.storage, writing, ready) }
+        observe_time(mut state.profile.report.delivery, ready, delivered)
+        profile_self(mut state.profile)
+    }
+    report_alerts(row.alerts, row.recorded_utc)
+    let updating = profile_clock(state.profile)
+    update_dashboard(mut state, move row)
+    if state.profile.enabled { observe_time(mut state.profile.report.model, updating, std.sys.Clock.now()) }
+}
+
+priv fn live_window(options: Options, sort: ProcessSort, started: u64,
+    requests: std.sync.Channel<SampleRequest>, updates: std.sync.Channel<LiveUpdate>)
+    needs { ui.WindowHost, WindowsProcesses, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { DashboardError } {
     let host = open_dashboard(false)?
     defer host.window.close()
-    let state = new_dashboard(options.interval_ms, processes.sort, writer.is_some())
+    let state = new_dashboard(options.interval_ms, sort, options.history.is_some())
     state.profile = begin_profile(options.profile, started, "dashboard")
     defer finish_profile(state.profile)
     profile_self(mut state.profile)
     state.overview_limit = options.top
     state.explorer.open = options.explorer
     state.hardware.open = options.hardware
-    if processes.sort == .Memory { state.explorer.order = process_order_for(.WorkingSet) }
-    let measured_at = start_ns
+    if sort == .Memory { state.explorer.order = process_order_for(.WorkingSet) }
+    let schedule = LiveSchedule {}
+    let remaining = options.count ?? std.u64.MAX
+    let single = std.tasks.Tasks.width() == 1
     paint_dashboard(mut host.window, mut host.scene, mut state)
-    for _ in 0..(options.count ?? std.u64.MAX) {
-        loop {
-            let wait = dashboard_wait(measured_at, std.sys.Clock.now(), state.interval_ms)
-            if !dashboard_input(mut host, mut state, wait) { return }
-            if dashboard_wait(measured_at, std.sys.Clock.now(), state.interval_ms) == 0 { break }
-            paint_dashboard(mut host.window, mut host.scene, mut state)
+    while remaining > 0 {
+        let wait = live_wait(schedule, std.sys.Clock.now(), state.interval_ms)
+        if !dashboard_input(mut host, mut state, wait) { return }
+        if schedule.pending {
+            // A blocking channel wait lends the scheduler a token on a
+            // one-CPU host. Never wait indefinitely on the UI thread.
+            let update = if single { updates.recv_timeout(1_000_000).ok() } else { updates.try_recv().ok() }
+            if move update is .Some(event) {
+                schedule.pending = false
+                match move event {
+                    .Baseline(at) => { schedule.previous = at },
+                    .Frame(frame) => {
+                        let previous = schedule.previous
+                        schedule.previous = frame.row.cpu_at_ns
+                        accept_frame(mut state, move frame, previous)
+                        remaining -= 1
+                        host.scene.invalidate()
+                    },
+                }
+            } else if updates.is_closed() { return }
         }
-        processes.sort = state.sort
-        let capture = profile_clock(state.profile)
-        let sample = sample_system(mut sampler, mut logical, mut baseline, mut graphics, mut processes)
-        profile_collection(mut state.profile, sample, capture, measured_at, state.interval_ms, processes.query.used_basic)
-        profile_self(mut state.profile)
-        sample.alerts = evaluate_alerts(mut alarms, sample)
-        let utc = std.time.format_rfc3339(std.sys.Clock.wall())
-        report_alerts(sample.alerts, utc)
-        let previous_ns = measured_at
-        measured_at = sample.cpu_at_ns
-        let row = history_sample(move sample, move utc, state.interval_ms, previous_ns, true)
-        if writer is .Some(store) {
-            let writing = profile_clock(state.profile)
-            save_dashboard_sample(store, mut row, options.top)?
-            if state.profile.enabled { observe_time(mut state.profile.report.storage, writing, std.sys.Clock.now()) }
+        if remaining > 0 && !request_if_due(mut schedule, requests, std.sys.Clock.now(), state.interval_ms, state.sort) {
+            return
         }
-        let updating = profile_clock(state.profile)
-        update_dashboard(mut state, move row)
-        if state.profile.enabled { observe_time(mut state.profile.report.model, updating, std.sys.Clock.now()) }
-        host.scene.invalidate()
         paint_dashboard(mut host.window, mut host.scene, mut state)
+    }
+}
+
+priv fn run_dashboard(options: Options, sort: ProcessSort, alarms: AlertMonitor, started: u64)
+    needs { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses,
+        WindowsGpu, WindowsGpuCounters, WindowsSqlite, ui.WindowHost, std.Unsafe, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { HistoryError, DashboardError } {
+    let requests = std.sync.Channel.new<SampleRequest>(1)
+    defer std.sync.Channel.release(move requests)
+    let updates = std.sync.Channel.new<LiveUpdate>(1)
+    defer std.sync.Channel.release(move updates)
+    scope {
+        let worker = fork { try live_worker(options, sort, alarms.clone(), requests, updates) }
+        let window = try live_window(options, sort, started, requests, updates)
+        // Wake an idle receiver and a sender even when window creation failed.
+        requests.close()
+        updates.close()
+        let result = std.tasks.Task.join_ok(move worker)
+        if move window is .Err(e) { fail e }
+        if move result is .Err(e) { fail e }
     }
 }

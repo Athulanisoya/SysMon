@@ -1,8 +1,8 @@
 # SysMon for Windows
 
-**Phase 5A · Performance profiling and optimization**
+**Phase 5B · Concurrent metric collection and UI responsiveness**
 
-SysMon shows overall and per-logical-processor CPU usage, memory, GPU load and memory, available GPU temperatures, disks, network traffic and Windows processes. It refreshes once per second by default. The terminal and [native dashboard](#native-dashboard) show the five busiest processes by default. Use the [Process Explorer](#process-explorer) to search the full live list or inspect a selected process. Open [Hardware](#hardware-monitoring-and-device-graphs) to follow a specific logical processor, GPU, drive or network interface over time. All views share the same Blood collectors. [Profile SysMon](#performance-profiling) to check how much CPU and memory the monitor uses and how long each refresh takes. Set [resource alerts](#resource-usage-alerts), [record local SQLite history](#historical-metric-recording), [inspect a timeline](#inspect-a-live-or-recorded-graph) or [browse a recording](#replay-sqlite-history).
+SysMon shows overall and per-logical-processor CPU usage, memory, GPU load and memory, available GPU temperatures, disks, network traffic and Windows processes. It refreshes once per second by default. The terminal and [native dashboard](#native-dashboard) show the five busiest processes by default. Use the [Process Explorer](#process-explorer) to search the full live list or inspect a selected process. Open [Hardware](#hardware-monitoring-and-device-graphs) to follow a specific logical processor, GPU, drive or network interface over time. All views share the same Blood collectors. The [live dashboard](#concurrent-collection) collects data and records history on a background worker. [Profile SysMon](#performance-profiling) to check how much CPU and memory the monitor uses and how long each refresh takes. Set [resource alerts](#resource-usage-alerts), [record local SQLite history](#historical-metric-recording), [inspect a timeline](#inspect-a-live-or-recorded-graph) or [browse a recording](#replay-sqlite-history).
 
 ## Run the monitor
 
@@ -79,7 +79,7 @@ Open the live window from PowerShell in the project root after the [build](#buil
 
 **Using the window**
 
-- The first frame says **Measuring** while the rate counters acquire a second reading. Once live, select **CPU**, **Memory**, **GPU** or **Disk** to change the large graph. Each card shows the value at the selected time. The border identifies the selected series.
+- The first frame says **Measuring** during counter startup and the first interval. Once live, select **CPU**, **Memory**, **GPU** or **Disk** to change the large graph. Each card shows the value at the selected time. The border identifies the selected series.
 - CPU uses the existing overall CPU measurement. Memory shows physical RAM in use. GPU shows the highest available engine utilization across adapters. Disk shows capacity used on the fullest readable drive. The leading GPU or drive can change between samples.
 - The large graph starts at 0–100%. The network panel uses a shared scale for download and upload, adjusted to the largest displayed rate. It sums interfaces with valid rates, so a VPN and its physical link may count the same traffic twice. `N/A` and gaps indicate missing data. Zero is a valid reading.
 - Both graphs use [elapsed time and a shared cursor](#inspect-a-live-or-recorded-graph). The newest reading appears on the right.
@@ -112,7 +112,7 @@ The explorer is read-only. A process can disappear, fall outside the recorded ra
 
 - **Borrowed data and typed sorting.** `process_listing` borrows a slice of `ProcessReading` values. It sorts a separate `Vec<ProcessRank>` containing source indices, PIDs and keys. The `ProcessSortKey` enum keeps byte counts as `u64`, percentages as `f64`, text as strings and missing values explicit. Numeric ties use ascending PID. A generated test varies list size, missing readings, ties and direction.
 - **Messages and state.** A native `ui.TextField` emits `ui.FieldChange` through `DashMsg.Search`. The update function uses `match move` to consume each message and applies edits to the field. `Option<ProcessSelection>` owns a selected reading so it can outlive the current snapshot. Only that selection needs a bounded `std.VecDeque` of CPU readings. Replay updates the details without appending to the live chart.
-- **Ownership and effects.** The dashboard moves the complete sample into the model. For a limited recording, `save_dashboard_sample` temporarily swaps in the ranked prefix with `std.mem.replace`. A scoped `defer` restores the full vector even if `save_history` propagates an error through `?`. The writer declares `WindowsSqlite`. Searching, sorting and painting need no process handles or database calls. The existing sampling loop supplies each update without another timer or worker.
+- **Ownership and effects.** The dashboard moves the complete sample into the model. For a limited recording, `save_dashboard_sample` temporarily swaps in the ranked prefix with `std.mem.replace`. A scoped `defer` restores the full vector even if `save_history` propagates an error through `?`. The writer declares `WindowsSqlite`. Searching, sorting and painting need no process handles or database calls. The explorer uses the same worker and schedule as the overview.
 - **Native time values.** [GetProcessTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes) supplies the creation time used alongside the PID. The view subtracts the [Windows to Unix epoch offset](https://learn.microsoft.com/en-us/windows/win32/sysinfo/converting-a-time-t-value-to-a-file-time) and checks the nanosecond conversion before constructing a Blood timestamp. Kernel and user values are durations, so dividing by 10 million converts their 100 ns ticks to seconds.
 
 ### Hardware monitoring and device graphs
@@ -188,7 +188,35 @@ Blood 0.0.26 ships a [first-party UI package](https://github.com/anomalyco/blood
 - **Packages and effects.** [package.lock](package.lock) pins the ten resolved packages. The [manifest](package.blood) grants `ui` native FFI and the specific live resize callback `blood_ui_live_relayout_cb`. Only the window loop and presentation need `ui.WindowHost`. A failed window open propagates as `DashboardError` and exits with code 1. Omit `--gui`, `--hardware` and `--explorer` for the terminal.
 - **State and messages.** `ui.View<DashMsg>` describes the controls. The `DashMsg` enum lists the events and `match` handles each one. The draw function borrows the model. The update function takes `mut state` to change selection, cadence or sorting. Neither calls Windows collectors.
 - **Ownership.** Once per interval, `sample_system` collects the readings and `evaluate_alerts` checks all processes before any limit is applied. `history_sample` consumes the frame with `move`. The optional SQLite writer borrows the limited row, then the dashboard takes ownership of the complete snapshot. A bounded `std.VecDeque` stores the chart values and card details. `Option<f64>` keeps missing measurements distinct from zero.
-- **Timing and cleanup.** The host waits for input or the remaining monotonic interval. Repaints can use the latest snapshot without taking a new sample. `defer` closes the window, GPU query and writer on normal exit and propagated failures. Collection and SQLite writes are synchronous. A slow query or busy database can delay window input. Each collector retains its own timestamp.
+- **Timing and cleanup.** The host waits for input or the remaining monotonic interval. Repaints can use the latest snapshot without taking a new sample. `defer` closes the window, GPU query and writer on normal exit and propagated failures. The [live worker](#concurrent-collection) handles collection and SQLite writes. A slow query can delay the next frame while the window continues to handle input. Each collector retains its own timestamp.
+
+## Concurrent collection
+
+The dashboard opens while Windows initializes the counters. Try opening Hardware or Process Explorer, changing the refresh interval or holding the graph while the monitor records.
+
+```powershell
+.\build\SysMon.exe --gui --profile --interval-ms 100 --history .\build\live.db
+.\build\SysMon.exe --hardware --profile --count 30
+.\build\SysMon.exe --explorer --profile --interval-ms 250
+```
+
+Click **Profile +** to inspect **Read overlap** and **UI delivery**. A positive overlap means the process and device acquisition intervals intersected. Delivery measures how long the completed frame waited for the window to accept it. A slow sensor or busy disk can still delay the next reading. The window continues handling input and displaying its latest completed snapshot.
+
+### How the work is divided
+
+1. The window thread handles input, graph selection, the process table and rendering. A [live worker](src/core/live.blood) opens the optional database, warms the GPU query and establishes rate baselines. The initial timestamp starts the schedule. The baseline never counts toward `--count`.
+2. At each deadline the window sends the current interval and sort order. While a request is pending the host waits up to 8 ms for input between checks for a reply. Windows scheduling can extend that wait. If Blood reports only one runnable task slot, a 1 ms channel wait lets the worker use that slot. Between requests the host can sleep until input or the next deadline.
+3. In both CLI and dashboard modes, [sample_system](src/core/sampler.blood) reads CPU, cores and RAM, then forks process enumeration while the sampler reads network interfaces, disks and GPUs. `--top 0` skips the process task. The branches keep independent timestamps. Either can finish first. Each CPU percentage or transfer rate uses its own baseline and elapsed time.
+4. After the join, the sampler updates the PID map, ranks processes using this frame's RAM reading, evaluates alerts and writes the requested rows to SQLite. The live window receives the full snapshot. Refresh and sort changes during a read affect the next request. Selection and cursor state stay on the window thread.
+
+The window sends at most one request at a time. A delayed sample cannot queue a burst of catch-up work. Closing the window closes the channels and joins the worker. A native call already running can delay process exit. An in-progress transaction may finish after the final displayed frame. Use a finite `--count` to record an exact number of completed samples. Storage errors return exit code 1. [Replay](#replay-sqlite-history) remains read-only and loads pages synchronously without starting live tasks.
+
+### Blood concurrency concepts
+
+- **Structured concurrency.** The [manifest](package.blood) allows `.Scheduler`. `main` provides `std.tasks.PoolTasks` to functions that declare `needs { std.tasks.Tasks }`. Each `fork` belongs to a `scope`. A linear task handle is consumed once with `Task.join_ok(move task)`. The worker returns a typed `Result` so the caller can propagate a recording error after joining.
+- **Ownership and backpressure.** Two `std.sync.Channel` values each hold one item. The window passes a small copyable request. The sampler transfers an owned frame with `move`. Only the sampler mutates previous readings and alert streaks. The process task receives a copy of its query configuration and returns owned rows. The UI and sampler share no lock around collection or drawing.
+- **Native services.** `shareable extern service` permits a binding on a worker. SysMon is responsible for correct handle use. The live sampler owns the [PDH query and counters](https://learn.microsoft.com/en-us/windows/win32/api/pdh/nf-pdh-pdhclosequery) and the [SQLite connection and statements](https://www.sqlite.org/threadsafe.html) from creation to cleanup. Disk collection restores the [calling thread's error mode](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setthreaderrormode). Process and adapter buffers stay local to their calls. Only the window thread uses `ui.WindowHost`.
+- **Cleanup.** Closing a channel wakes blocked peers. `defer` releases the GPU query, writer and channel handles. Test clocks exercise interval and ordering rules without waiting for real refresh periods. See [responsiveness checks](#responsiveness-checks) for real Windows measurements.
 
 ## Performance profiling
 
@@ -212,6 +240,7 @@ $report = $line.Substring('SysMon profile '.Length) | ConvertFrom-Json
 $report | Select-Object mode, process_source, mean_cpu_percent, peak_sampled_working_set_bytes, missed_intervals
 $report.collect
 $report.processes
+$report.overlap
 ```
 
 | Field | Interpretation |
@@ -220,7 +249,8 @@ $report.processes
 | `cpu_percent`, `mean_cpu_percent` | SysMon CPU time divided by elapsed time and logical processor count. The mean averages valid interval percentages. Very short intervals can read zero due to CPU accounting granularity. |
 | `working_set_bytes`, `private_bytes`, `peak_sampled_working_set_bytes` | Current resident and private memory and the largest observed working set. Peaks between samples can be missed. Profiling queries SysMon's own process even with `--top 0`. |
 | `interval`, `late_by`, `missed_intervals` | Time between consecutive CPU readings, nonnegative delay past the requested interval and total full extra periods elapsed. For example, 350 ms between readings at a 100 ms target counts two missed intervals. The first interval includes any work after the baseline. |
-| `collect`, `system`, `disks_and_gpu`, `processes` | Overall sampling, then three spans ending at the network counters, GPU sample and process report. The middle span includes network and CPU calculations. The last span includes process ranking. `process_source` identifies the last enumeration path. |
+| `collect`, `system`, `disks_and_gpu`, `processes` | Collection includes the join and ranking. System covers CPU through RAM. The existing `disks_and_gpu` field now includes network, disks and GPU. The `processes` timer covers enumeration and process reads independently. `process_source` identifies the last enumeration path. Concurrent stage durations can sum to more than `collect`. |
+| `overlap`, `delivery` | Intersection of the process and device read intervals, and time from a prepared live frame (including any recording) to acceptance by the window. Overlap is zero for disjoint reads. Counts stay zero for skipped stages. |
 | `model`, `present` | Live dashboard state update and scene update through submission, measured separately. The panel shows the previous completed draw. Presentation timing excludes idle waits, display scan-out and GPU completion. |
 | `storage` | Recording work or replay page and snapshot reads. CLI recording includes snapshot construction. Dashboard recording times the write of an already prepared snapshot. |
 
@@ -248,7 +278,7 @@ Use PowerShell 7 beside [package.blood](package.blood). If a terminal predates t
 $env:Path = "$env:LOCALAPPDATA\Programs\Blood-0.0.26\bin;$env:ProgramFiles\LLVM\bin;$env:Path"
 ```
 
-The following commands stop on the first failure. Each suite runs 177 tests. The 14,336 additional property cases cover overall CPU, logical CPU, GPU, RAM, disk, network, process CPU, history, alerts, chart coordinates, peak preservation, process ordering, interface identity and sampling intervals. The executable then prints three combined readings. Lint exits successfully with one advisory about the size of the native network row. The network section explains why.
+The following commands stop on the first failure. Each suite runs 184 tests. The 16,384 additional property cases cover overall CPU, logical CPU, GPU, RAM, disk, network, process CPU, history, alerts, chart coordinates, peak preservation, process ordering, interface identity, sampling intervals, concurrent deadlines and read overlap. The executable then prints three combined readings. Lint exits successfully with one advisory about the size of the native network row. The network section explains why.
 
 ```powershell
 New-Item -ItemType Directory -Force -Path .\build | Out-Null
@@ -265,6 +295,8 @@ blood pkg fetch --frozen &&
     blood test --engine vm --seeds 1024 -k 'explorer ordering' &&
     blood test --engine vm --seeds 1024 -k 'hardware identity' &&
     blood test --engine vm --seeds 1024 -k 'profile cadence' &&
+    blood test --engine vm --seeds 1024 -k 'concurrent schedule' &&
+    blood test --engine vm --seeds 1024 -k 'concurrent overlap' &&
     blood check &&
     blood lint &&
     blood build sysmon.main --target x86_64-pc-windows-msvc -o .\build\SysMon.exe &&
@@ -500,7 +532,7 @@ The denominator uses [GetActiveProcessorCount](https://learn.microsoft.com/en-us
 - **Buffer safety.** The basic list uses 48-byte `@repr(C)` headers. The `@indirect` call uses the address of the fixed export in the loaded `ntdll.dll`. The decoder requires `std.Unsafe` for `std.ffi.Ptr`. It checks the available header bytes before each read, validates the PID and next offset, and checks alignment and bounds before copying a UTF-16 name. Owned strings survive the buffer release. No new package or C shim is required.
 - **Ownership and cleanup.** Each successful open schedules [CloseHandle](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-closehandle) with `defer`. The process handle closes before the next row, and `defer` also releases each temporary buffer or snapshot handle when its scope ends. `record_processes` consumes the vector with `move`, borrows the previous counters through `get_view`, and replaces the map with just this sample's valid timings. The renderer borrows the sorted rows.
 - **Missing data and tests.** `Option` keeps a missing CPU percentage distinct from 0%. `ProcessReport` distinguishes disabled collection, a failed snapshot and a complete list with potentially partial rows. Sorting and percentage calculations are independent of Windows. Generated tests verify CPU bounds and the effect of doubling logical processor capacity.
-- **Scheduling.** Process reads follow the disk and GPU measurements in the same sampling loop. Separate per-process timestamps account for differences in enumeration order and duration. Short-lived processes can fall entirely between snapshots. The `--top` setting limits the terminal, overview and recording. A positive value leaves all sampled rows available to the live explorer. Use `--top 0` to avoid enumeration.
+- **Scheduling.** Process enumeration can overlap the network, disk and GPU reads. The process timestamp marks the end of enumeration before ranking. It can precede the GPU timestamp. Separate per-process timestamps account for differences in enumeration order and duration. Short-lived processes can fall entirely between snapshots. The `--top` setting limits the terminal, overview and recording. A positive value leaves all sampled rows available to the live explorer. Use `--top 0` to avoid enumeration.
 
 ## How network monitoring works
 
@@ -578,8 +610,9 @@ All files share `namespace sysmon`. Sibling `*_tests.blood` files are omitted fr
 
 | Source | Role | Tests |
 | --- | --- | --- |
+| [src/core/live.blood](src/core/live.blood) | Initialize shared sampling logic and coordinate live requests, recording and replies. | [Ordering, retention and failures](src/core/live_tests.blood) |
 | [src/main.blood](src/main.blood) | Parse arguments with `@derive(cli.Command)`, validate bounds, wire the Windows services and run the loop. | [CLI and simulated time](src/main_tests.blood) |
-| [src/ui/dashboard.blood](src/ui/dashboard.blood) | Open the window, handle messages, schedule samples and present each scene. | [Window options, controls and waiting](src/ui/dashboard_tests.blood) |
+| [src/ui/dashboard.blood](src/ui/dashboard.blood) | Open the window, handle messages, schedule samples and present each scene. | [Window controls](src/ui/dashboard_tests.blood) and [concurrent scheduling](src/ui/live_tests.blood) |
 | [src/ui/dashboard_model.blood](src/ui/dashboard_model.blood) | Select device values, sum rates and bound the session history. | [Missing data, aggregation and eviction](src/ui/dashboard_tests.blood) |
 | [src/ui/components.blood](src/ui/components.blood) and [panels](src/ui/panels.blood) | Draw cards, controls, alerts and a responsive process table. | [Headless view builds](src/ui/dashboard_tests.blood) |
 | [src/ui/timeline.blood](src/ui/timeline.blood) | Select timestamp ranges, nearest points and held cursors. | [Ranges, navigation and clock resets](src/ui/timeline_tests.blood) |
@@ -627,7 +660,7 @@ All files share `namespace sysmon`. Sibling `*_tests.blood` files are omitted fr
 
 **Ownership and borrowing.** The Windows memory collector owns a fresh buffer. `WindowsMemory.status(mut buffer)` borrows it exclusively for the duration of the call. The returned snapshot contains numbers, so it retains no reference to that buffer. The combined `SystemSample` moves as a single value. The sampler owns its CPU history, which `cpu_stats` borrows for reading.
 
-**Typed effects and failure handling.** `needs` makes each function's dependencies visible. `main` supplies `WindowsCpu`, `WindowsCores`, `WindowsMemory`, `WindowsDisk`, `WindowsNetwork`, `WindowsProcesses`, `WindowsGpu`, `WindowsGpuCounters`, `WindowsConsole`, `WindowsSqlite`, `ui.WindowHost` and `std.Unsafe` through `provide`. The math functions require no OS access. `MemoryReading` distinguishes a valid snapshot, a failed call with a Windows error code and invalid counts. CPU uses `Result` for OS errors and `Option` for invalid intervals. Output errors propagate with `fails { std.sys.IoError }` and `?`.
+**Typed effects and failure handling.** `needs` makes each function's dependencies visible. `main` supplies `WindowsCpu`, `WindowsCores`, `WindowsMemory`, `WindowsDisk`, `WindowsNetwork`, `WindowsProcesses`, `WindowsGpu`, `WindowsGpuCounters`, `WindowsConsole`, `WindowsSqlite`, `ui.WindowHost`, `std.tasks.PoolTasks` and `std.Unsafe` through `provide`. The math functions require no OS access. `MemoryReading` distinguishes a valid snapshot, a failed call with a Windows error code and invalid counts. CPU uses `Result` for OS errors and `Option` for invalid intervals. Output errors propagate with `fails { std.sys.IoError }` and `?`.
 
 **Disk ownership and effects.** The collector borrows a NUL-terminated UTF-16 root, such as `C:\`, for each Win32 call. The `@ptr` annotation passes the slice as a pointer without an extra length argument. Windows fills three distinct `mut u64` outputs. The owning `Vec<DiskVolume>` moves into the combined sample. The renderer borrows that list. A discovery error is represented by `Result`, while `DiskReading` separates valid capacity, an individual API failure and inconsistent measurements. Labels use `Option<str>` independently of capacity.
 
@@ -639,9 +672,31 @@ All files share `namespace sysmon`. Sibling `*_tests.blood` files are omitted fr
 
 ## Live validation
 
+### Responsiveness checks
+
+The live window continued responding while the sampler was busy. On a Windows 11 x64 desktop with 24 logical processors and roughly 372 processes, the median of the three 95th-percentile message round trips fell from 6.24 ms to 0.36 ms. The worker also used more memory and slightly more CPU.
+
+| Metric | [Phase 5A](https://github.com/Athulanisoya/SysMon/commit/e8418bcff0348a57525fa0952f7fdbef2bb4d72997e5a726d607a624ead079bd) | Phase 5B |
+| --- | ---: | ---: |
+| Window message response, p95 | 6.24 ms | 0.36 ms |
+| First submitted frame from entry to `main` | 347.5 ms | 181.4 ms |
+| First collection complete | 353.4 ms | 302.3 ms |
+| Mean collection duration | 5.48 ms | 3.77 ms |
+| Mean interval at a 100 ms target | 103.65 ms | 101.81 ms |
+| Mean read overlap | — | 1.90 ms |
+| Mean delivery time | — | 3.32 ms |
+| CPU share of machine | 0.665% | 0.724% |
+| Peak sampled working set | 139.8 MiB | 143.0 MiB |
+
+**Method.** The final comparison used `--gui --profile --count 35 -i 100 --history FILE` with a fresh database per run in the order 5A, 5B, 5B, 5A, 5A, 5B. All 210 rows were present, in order, with the expected elapsed times. Neither version missed a whole period during these runs. The table reports medians of per-run measurements. CPU share uses process CPU time divided by launch-to-exit time and processor count. A PowerShell harness sent `WM_NULL` with a 600 ms timeout and slept 12 ms between probes. The p95 calculation covers seconds 1 to 3.45 after launch. It tests message handling. Physical input and display latency are outside this measurement. Busy periods during startup can still take longer. The longest first-second probe in Phase 5B took 30.4 ms. These short local measurements depend on Windows scheduling, drivers, storage and other applications.
+
+**Blocked writer.** During a separate 12-sample run per version a second SQLite connection held a write lock on each test database for about 215 ms. The slowest window probe during contention took 198.2 ms in Phase 5A and 0.82 ms in Phase 5B. Both recorded all 12 samples and reported one missed period. Moving the write to a worker kept the window responsive even though the next sample was late.
+
+**Lifecycle.** The window closed during counter startup and during a 60-second idle interval without waiting for a sample. The dashboard completed six samples restricted to one logical processor. An invalid recording path returned exit code 1 with a history diagnostic. Another live recording captured 17 samples while the interval changed from 250 to 500 to 1,000 ms. Hardware, Process Explorer, alert transitions and disabled collectors were checked. Replay opened a Phase 5A recording without starting live collectors or changing the database hash.
+
 ### Performance checks
 
-On one Windows 11 x64 machine with 24 logical processors and about 370 processes, switching the process list API reduced the time spent sampling processes by 72%. Overall collection took 62% less time. Startup and peak resident memory did not improve.
+In the Phase 4D to 5A comparison on one Windows 11 x64 machine with 24 logical processors and about 370 processes, switching the process list API reduced the time spent sampling processes by 72%. Overall collection took 62% less time. Startup and peak resident memory did not improve.
 
 | Metric | [Phase 4D](https://github.com/Athulanisoya/SysMon/commit/fc4e149d7e2f2681a5b6280a9e70914f320e6e276ff06e5c3833e8087f946acf) | Phase 5A |
 | --- | ---: | ---: |
@@ -656,11 +711,11 @@ On one Windows 11 x64 machine with 24 logical processors and about 370 processes
 | Launch to first detected window | 391 ms | 404 ms |
 | Launch to exit | 4.142 s | 4.233 s |
 
-**Method.** Both Windows x64 builds used Blood 0.0.26 with profiling disabled. The six runs used the order 4D, 5A, 5A, 4D, 4D, 5A with `--gui --count 35 -i 100 --history FILE` and a fresh file each time. All six runs recorded 35 samples. The table gives the median of each set of three results. Exclude the first row for steady sampling. For each run, average the differences from `gpu_at_ns` and `cpu_at_ns` to `processes_at_ns` for the process and collection rows respectively. This common collection span starts just after the CPU read. The built-in `collect` timer starts just before it. Compute intervals between CPU timestamps. Poll the main window handle and memory about every 10 ms and divide process CPU time by wall time and processor count. A detected window can precede a finished frame. These short tests reflect one desktop workload and are sensitive to scheduling, driver state and other apps.
+**Method.** Both Windows x64 builds used Blood 0.0.26 with profiling disabled. The six runs used the order 4D, 5A, 5A, 4D, 4D, 5A with `--gui --count 35 -i 100 --history FILE` and a fresh file each time. All six runs recorded 35 samples. The table gives the median of each set of three results. Exclude the first row for steady sampling. This method is specific to the consecutive reads in Phases 4D and 5A. For those builds, average the differences from `gpu_at_ns` and `cpu_at_ns` to `processes_at_ns` for the process and collection rows respectively. This common collection span starts just after the CPU read. The built-in `collect` timer starts just before it. Compute intervals between CPU timestamps. Poll the main window handle and memory about every 10 ms and divide process CPU time by wall time and processor count. A detected window can precede a finished frame. These short tests reflect one desktop workload and are sensitive to scheduling, driver state and other apps.
 
 **Responsiveness.** In two separate runs per build with `--gui -i 100 -n 46`, a PowerShell harness sent `WM_NULL` to the test window with `SendMessageTimeoutW`, waiting 12 ms between probes. From 1 to 4.35 seconds after launch, the 95th percentile round trip was 21.1–22.4 ms in Phase 4D and 3.8–6.7 ms in Phase 5A. The longest first-second response was 35.4 ms and 23.3 ms respectively. No probe reached the 600 ms timeout. This measures the UI thread's ability to respond to messages. A visible frame also depends on rendering and the display.
 
-**Startup tradeoff.** An early-window experiment blocked input for over 200 ms during GPU initialization. The final build warms the counters before opening the window. Blood 0.0.26 rejected passing the current `WindowsGpuCounters` service to a scoped worker because the service is not declared shareable across threads. Collection remains synchronous and retains separate timestamps for each device.
+**Phase 5A startup tradeoff.** An early-window experiment blocked input for over 200 ms during GPU initialization. Phase 5A warmed the counters before opening the window because the GPU service was then unavailable on workers. Phase 5B moved the complete query lifetime into the [live worker](#concurrent-collection).
 
 **Benchmarks and compatibility.** With the [benchmark command](#blood-performance-techniques), the median iteration took 137 ns to parse two GPU counter names and 19.8 µs to reduce a 3,600-point hardware series. Both Windows enumeration paths were exercised on Windows 11, including a forced Tool Help fallback. Windows 10 was not tested directly.
 
@@ -870,4 +925,4 @@ The original template prints `hello from sysmon`. This project uses the manifest
 
 ## Later phases
 
-Repeat these comparisons with long recordings, larger device inventories and full replay pages. Investigate asynchronous collection only where the Windows services and ownership rules allow safe transfer of work.
+Exercise longer recordings, hot-plug events and repeated database failures under load. Measure replay page latency separately on large archives.

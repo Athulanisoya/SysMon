@@ -70,7 +70,7 @@ priv fn valid_history_options(options: Options) -> bool {
 
 priv fn monitor(options: Options, sort: ProcessSort, move alarms: AlertMonitor, started: u64)
     needs { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses,
-        WindowsGpu, WindowsGpuCounters, WindowsConsole, WindowsSqlite, ui.WindowHost, std.Unsafe, std.sys.Clock, std.sys.Stdio }
+        WindowsGpu, WindowsGpuCounters, WindowsConsole, WindowsSqlite, ui.WindowHost, std.Unsafe, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, HistoryError, DashboardError } {
     if options.replay is .Some(path) {
         replay_dashboard(path, options.explorer, options.hardware, begin_profile(options.profile, started, "replay"))?
@@ -80,41 +80,22 @@ priv fn monitor(options: Options, sort: ProcessSort, move alarms: AlertMonitor, 
         show_history(path, count)?
         return
     }
-    let writer: Option<HistoryWriter> = if options.history is .Some(path) {
-        .Some(open_writer(path, options.history_limit ?? DEFAULT_HISTORY_LIMIT)?)
-    } else { .None }
-    defer finish_history(move writer)
-    let interval_ns = options.interval_ms * 1_000_000
-    let limit = options.count ?? std.u64.MAX
-    let interactive = !options.gui && std.sys.Stdio.is_tty(1)
-    let redraw = interactive && supports_redraw()
     if WindowsCpu.group_count() > 1 {
         std.sys.Stdio.eprintln("Multiple processor groups detected. Overall CPU covers the primary group only.")
     }
-    let graphics = gpu_sampler(options.gpu == "on")
-    defer close_gpu_query(mut graphics.query)
-    let first_gpu = sample_gpu(mut graphics)
-    let first = read_cpu()
-    let measured_at = std.sys.Clock.now()
-    if first is .Err(code) {
-        std.sys.Stdio.eprintln("Initial GetSystemTimes failed (Windows error $code)")
-    }
-    let sampler = cpu_sampler(first)
-    let logical = core_sampler(options.cores != "off")
-    let initial_cores = sample_cores(mut logical)
-    let baseline = NetworkBaseline { counters: Map.new() }
-    let table = read_network()
-    let initial = record_network(mut baseline, move table, std.sys.Clock.now())
-    let processes = ProcessSampler { top: options.top, sort, previous: Map.new() }
-    let first_memory: MemoryReading = if redraw { read_memory() } else { .Invalid }
-    let first_report = sample_processes(mut processes, first_memory)
-    // Counter warm-up can block the thread. Finish it before exposing
-    // a native window, then count window creation toward the first interval.
     if options.gui {
-        run_dashboard(options, writer, started, measured_at, mut sampler, mut logical, mut baseline,
-            mut graphics, mut processes, mut alarms)?
+        run_dashboard(options, sort, alarms, started)?
         return
     }
+    let writer = live_writer(options)?
+    defer finish_history(move writer)
+    let interval_ns = options.interval_ms * 1_000_000
+    let limit = options.count ?? std.u64.MAX
+    let interactive = std.sys.Stdio.is_tty(1)
+    let redraw = interactive && supports_redraw()
+    let graphics = gpu_sampler(options.gpu == "on")
+    defer close_gpu_query(mut graphics.query)
+    let (state, first) = start_sampling(options, sort, mut graphics, redraw)
     let profile = begin_profile(options.profile, started, "cli")
     defer finish_profile(profile)
     profile_self(mut profile)
@@ -131,26 +112,27 @@ priv fn monitor(options: Options, sort: ProcessSort, move alarms: AlertMonitor, 
         }
         if redraw {
             screen.height = console_height()
-            screen.previous_rows = write_frame("CPU  Measuring first interval...", first_memory, read_disks(),
-                initial, first_report, initial_cores, first_gpu, [], screen)?
+            screen.previous_rows = write_frame("CPU  Measuring first interval...", first.memory, read_disks(),
+                first.network, first.processes, first.cores, first.gpu, [], screen)?
         } else {
             std.sys.Stdio.write_out("CPU  Measuring first interval...\n")?
         }
     }
     for index in 0..limit {
-        wait_for_sample(measured_at, interval_ns)
+        wait_for_sample(state.measured_at, interval_ns)
         let capture = profile_clock(profile)
-        let sample = sample_system(mut sampler, mut logical, mut baseline, mut graphics, mut processes)
-        profile_collection(mut profile, sample, capture, measured_at, options.interval_ms, processes.query.used_basic)
+        let sample = sample_system(mut state.cpu, mut state.cores, mut state.network, mut graphics, mut state.processes)
+        profile_collection(mut profile, collection_span(sample, capture, state.processes.query.used_basic),
+            state.measured_at, options.interval_ms)
         profile_self(mut profile)
         sample.alerts = evaluate_alerts(mut alarms, sample)
         let utc = if writer.is_some() || (!redraw && !sample.alerts.is_empty()) {
             std.time.format_rfc3339(std.sys.Clock.wall())
         } else { "" }
         if !redraw { report_alerts(sample.alerts, utc) }
-        let previous_ns = measured_at
-        measured_at = sample.cpu_at_ns
-        let cpu = cpu_line(sample.cpu, cpu_stats(sampler.history), redraw)
+        let previous_ns = state.measured_at
+        state.measured_at = sample.cpu_at_ns
+        let cpu = cpu_line(sample.cpu, cpu_stats(state.cpu.history), redraw)
         if redraw {
             screen.height = console_height()
             screen.alert_offset = index
@@ -222,7 +204,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
                 return 2
             }
         }
-        provide { std.Unsafe } {
+        provide { std.Unsafe, std.tasks.PoolTasks } {
             provide { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork,
                 WindowsProcesses, WindowsGpu, WindowsGpuCounters, WindowsConsole, WindowsSqlite, ui.WindowHost } {
                 monitor(options, sort, move alarms, started)?

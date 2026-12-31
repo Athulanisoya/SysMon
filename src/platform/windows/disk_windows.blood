@@ -1,6 +1,6 @@
 namespace sysmon
 
-priv extern service WindowsDisk {
+priv shareable extern service WindowsDisk {
     fn drives() -> u32 = "GetLogicalDrives"
     fn drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
     fn space(@ptr root: [u16], mut available: u64, mut total: u64, mut volume_free: u64) -> i32 = "GetDiskFreeSpaceExW"

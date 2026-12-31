@@ -69,14 +69,18 @@ priv fn profile_panel(mut v: ui.View<DashMsg>, p: RunProfile, compact: bool) {
             if !replay {
                 v.row("sampling", bar) { mut v =>
                     profile_pair(mut v, "System", r.system)
-                    profile_pair(mut v, "Drives + GPU", r.disks_and_gpu)
+                    profile_pair(mut v, "Net / disk / GPU", r.disks_and_gpu)
                     profile_pair(mut v, "Processes · ${r.process_source}", r.processes)
                     profile_pair(mut v, "Collection", r.collect)
+                }
+                v.row("concurrency", bar) { mut v =>
+                    profile_pair(mut v, "Read overlap", r.overlap)
+                    profile_pair(mut v, "UI delivery", r.delivery)
+                    profile_pair(mut v, "Late by", r.late_by)
                 }
             }
             v.row("timings", bar) { mut v =>
                 if !replay {
-                    profile_pair(mut v, "Late by", r.late_by)
                     profile_pair(mut v, "View update", r.model)
                 }
                 profile_pair(mut v, if replay { "Replay read" } else { "Recording" }, r.storage)

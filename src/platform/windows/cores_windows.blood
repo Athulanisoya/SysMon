@@ -11,7 +11,7 @@ priv struct ProcessorPerformance {
     reserved2: u32 = 0
 }
 
-priv extern service WindowsCores {
+priv shareable extern service WindowsCores {
     fn module(@ptr name: [u16]) -> u64 = "GetModuleHandleW"
     fn procedure(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
     fn active_count(group: u16) -> u32 = "GetActiveProcessorCount"

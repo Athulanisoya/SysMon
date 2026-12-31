@@ -50,7 +50,7 @@ priv struct AdapterPerf {
     power_override: u8
 }
 
-priv extern service WindowsGpu {
+priv shareable extern service WindowsGpu {
     fn enumerate(mut list: AdapterList) -> i32 = "D3DKMTEnumAdapters"
     fn info(request: AdapterRequest) -> i32 = "D3DKMTQueryAdapterInfo"
     fn close(mut handle: u32) -> i32 = "D3DKMTCloseAdapter"

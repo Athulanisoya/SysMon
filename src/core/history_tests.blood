@@ -12,7 +12,7 @@ priv fn example_frame() -> SystemSample {
         network: .Ok([move network]), network_at_ns: 104,
         disks: .Ok([test_volume()]), gpu: .Ready { rows: [example_gpu_reading()], counter_error: .Some(5) },
         gpu_at_ns: 106, processes: .Ready { rows: [move first, move second], top: 1, sort: .Memory },
-        processes_at_ns: 107,
+        process_start_ns: 104, processes_at_ns: 107, collected_ns: 108,
     }
 }
 

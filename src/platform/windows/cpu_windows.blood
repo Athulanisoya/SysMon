@@ -8,7 +8,7 @@ priv struct FileTime {
     high: u32
 }
 
-priv extern service WindowsCpu {
+priv shareable extern service WindowsCpu {
     fn system_times(mut idle: FileTime, mut kernel: FileTime, mut user: FileTime) -> i32 = "GetSystemTimes"
     fn last_error() -> u32 = "GetLastError"
     fn group_count() -> u16 = "GetActiveProcessorGroupCount"

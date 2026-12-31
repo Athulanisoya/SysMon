@@ -1,0 +1,92 @@
+namespace sysmon
+
+// The same bounded channels used by the live window, driven by a test
+// clock instead of real user input. Only the worker owns the writer.
+test "concurrent worker records in order and keeps full rows for the explorer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.Unsafe, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("sysmon-worker")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "ordered.db")
+        let options = cli.parse<Options>(["--gui", "--profile", "--history", path.clone(), "--history-limit",
+            "2", "--top", "1", "--cores", "off", "--gpu", "off"])?
+        provide { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses,
+            WindowsGpu, WindowsGpuCounters, WindowsSqlite, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            let requests = std.sync.Channel.new<SampleRequest>(1)
+            defer std.sync.Channel.release(move requests)
+            let updates = std.sync.Channel.new<LiveUpdate>(1)
+            defer std.sync.Channel.release(move updates)
+            scope {
+                let task = fork { try live_worker(options, .Cpu, alert_monitor(2), requests, updates) }
+                let baseline = updates.recv_timeout(5_000_000_000)
+                assert baseline is .Ok(event) && event is .Baseline(at) && at == 0
+                let total: u64 = 0
+                for ms in [100u64, 250u64, 500u64] {
+                    std.sys.Clock.Test.advance(std.time.millis(ms.to_i64()))
+                    total += ms * 1_000_000
+                    let sort: ProcessSort = if ms == 250 { .Memory } else { .Cpu }
+                    assert requests.try_send(SampleRequest { interval_ms: ms, sort }).is_ok()
+                    let result = updates.recv_timeout(5_000_000_000)
+                    assert result.is_ok()
+                    if result is .Ok(event) {
+                        assert event is .Frame(_)
+                        if event is .Frame(frame) {
+                            let row = frame.row
+                            assert row.elapsed_ns == .Some(ms * 1_000_000) && row.cpu_at_ns == total
+                            assert row.process_sort == .Some(sort) && row.interval_ms == ms
+                            assert row.processes is .Some(rows) && rows.len() > 1 && row.process_count == .Some(rows.len())
+                            assert row.cores.is_none() && row.gpus.is_none()
+                            assert frame.span.reads && frame.span.start == total && frame.ready == total
+                        }
+                    }
+                    assert updates.try_recv().is_err()
+                }
+                requests.close()
+                assert std.tasks.Task.join_ok(move task).is_ok()
+                assert updates.is_closed()
+            }
+            let db = sqlite_open(path, true)?
+            defer sqlite_close(db)
+            assert sqlite_scalar(db, c"SELECT count(*) FROM samples")? == 2
+            let second = history_by_id(db, 2)?
+            let third = history_by_id(db, 3)?
+            assert second.processes is .Some(rows) && rows.len() == 1 && second.process_sort == .Some(.Memory)
+            assert third.cpu_at_ns == 850_000_000 && third.process_sort == .Some(.Cpu)
+        }
+    }
+}
+
+test "concurrent worker propagates a writer failure and closes the response channel" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.Unsafe, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("sysmon-failure")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = cli.parse<Options>(["--gui", "--history", dir.path().clone()])?
+        provide { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses,
+            WindowsGpu, WindowsGpuCounters, WindowsSqlite, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            let requests = std.sync.Channel.new<SampleRequest>(1)
+            defer std.sync.Channel.release(move requests)
+            let updates = std.sync.Channel.new<LiveUpdate>(1)
+            defer std.sync.Channel.release(move updates)
+            scope {
+                let task = fork { try live_worker(options, .Cpu, alert_monitor(1), requests, updates) }
+                requests.close()
+                let result = std.tasks.Task.join_ok(move task)
+                assert result is .Err(error) && error.code != 0
+                assert updates.is_closed() && updates.len() == 0
+            }
+        }
+    }
+}
+
+test "concurrent process failure clears only the process baseline" {
+    let state = ProcessSampler { top: 5, sort: .Cpu, previous: Map.new() }
+    state.previous.insert(8, test_times(1, 0, 10, 1))
+    let batch = ProcessBatch { query: ProcessQuery { unavailable: true }, snapshot: .Err(5),
+        processors: 2, started: 3, finished: 7 }
+    let report = apply_process_batch(mut state, move batch, .Invalid)
+    assert report is .Failed(code) && code == 5
+    assert state.previous.len() == 0 && state.query.unavailable
+    let sample = example_frame()
+    sample.processes = move report
+    let row = history_sample(move sample, "2026-01-01T00:00:00Z", 100, 0)
+    assert row.memory.is_some() && row.gpus.is_some() && row.issues.contains("processes")
+}

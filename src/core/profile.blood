@@ -37,6 +37,8 @@ priv struct ProfileReport {
     system: Timing = Timing {}
     disks_and_gpu: Timing = Timing {}
     processes: Timing = Timing {}
+    overlap: Timing = Timing {}
+    delivery: Timing = Timing {}
     model: Timing = Timing {}
     present: Timing = Timing {}
     storage: Timing = Timing {}
@@ -91,19 +93,42 @@ priv fn observe_interval(mut report: ProfileReport, previous: u64, current: u64,
     report.missed_intervals += late / target
 }
 
-priv fn profile_collection(mut p: RunProfile, sample: SystemSample, start: u64, previous: u64,
-    interval_ms: u64, basic: bool) {
+// Overall collection includes ranking. The independent read spans can
+// overlap, so their sum can exceed the observed collection duration.
+@derive(Copy)
+priv struct CollectionSpan {
+    start: u64
+    cpu: u64
+    memory: u64
+    gpu: u64
+    processes: u64
+    process_start: u64
+    end: u64
+    basic: bool
+    reads: bool
+}
+
+priv fn collection_span(sample: SystemSample, start: u64, basic: bool) -> CollectionSpan {
+    CollectionSpan { start, cpu: sample.cpu_at_ns, memory: sample.memory_at_ns, gpu: sample.gpu_at_ns,
+        processes: sample.processes_at_ns, process_start: sample.process_start_ns, end: sample.collected_ns,
+        basic, reads: !(sample.processes is .Disabled) }
+}
+
+priv fn profile_collection(mut p: RunProfile, span: CollectionSpan, previous: u64, interval_ms: u64) {
     if !p.enabled { return }
-    if p.report.first_sample_ms.is_none() && sample.processes_at_ns >= p.started {
-        p.report.first_sample_ms = .Some((sample.processes_at_ns - p.started).to_f64() / 1_000_000.0)
+    if p.report.first_sample_ms.is_none() && span.end >= p.started {
+        p.report.first_sample_ms = .Some((span.end - p.started).to_f64() / 1_000_000.0)
     }
-    observe_interval(mut p.report, previous, sample.cpu_at_ns, interval_ms)
-    observe_time(mut p.report.collect, start, sample.processes_at_ns)
-    observe_time(mut p.report.system, start, sample.network_at_ns)
-    observe_time(mut p.report.disks_and_gpu, sample.network_at_ns, sample.gpu_at_ns)
-    if !(sample.processes is .Disabled) {
-        p.report.process_source = if basic { "basic" } else { "toolhelp" }
-        observe_time(mut p.report.processes, sample.gpu_at_ns, sample.processes_at_ns)
+    observe_interval(mut p.report, previous, span.cpu, interval_ms)
+    observe_time(mut p.report.collect, span.start, span.end)
+    observe_time(mut p.report.system, span.start, span.memory)
+    observe_time(mut p.report.disks_and_gpu, span.memory, span.gpu)
+    if span.reads {
+        p.report.process_source = if span.basic { "basic" } else { "toolhelp" }
+        observe_time(mut p.report.processes, span.process_start, span.processes)
+        let start = std.num.max(span.memory, span.process_start)
+        let end = std.num.min(span.gpu, span.processes)
+        observe_time(mut p.report.overlap, start, std.num.max(start, end))
     }
 }
 

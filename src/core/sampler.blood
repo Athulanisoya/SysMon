@@ -15,7 +15,9 @@ priv struct SystemSample {
     gpu: GpuReport
     gpu_at_ns: u64
     processes: ProcessReport
+    process_start_ns: u64
     processes_at_ns: u64
+    collected_ns: u64
     alerts: Vec<ResourceAlert> = []
 }
 
@@ -65,36 +67,88 @@ priv fn sample_gpu(mut sampler: GpuSampler) -> GpuReport needs { WindowsGpu, Win
     }
 }
 
+// Each task works on its own query configuration. No native buffer or
+// handle survives the call. Ranking uses the same frame's memory snapshot.
+priv struct ProcessBatch {
+    query: ProcessQuery
+    snapshot: Result<Vec<ProcessInfo>, u32>
+    processors: u32
+    started: u64
+    finished: u64
+}
+
+priv fn process_batch(move query: ProcessQuery) -> ProcessBatch
+    needs { WindowsProcesses, std.Unsafe, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let processors = WindowsProcesses.processor_count(std.u16.MAX)
+    let snapshot = process_snapshot(mut query)
+    ProcessBatch { query, snapshot, processors, started, finished: std.sys.Clock.now() }
+}
+
+priv fn apply_process_batch(mut sampler: ProcessSampler, move batch: ProcessBatch, memory: MemoryReading) -> ProcessReport {
+    sampler.query = batch.query
+    record_processes(mut sampler, move batch.snapshot, batch.processors, memory)
+}
+
 priv fn sample_processes(mut sampler: ProcessSampler, memory: MemoryReading) -> ProcessReport
     needs { WindowsProcesses, std.Unsafe, std.sys.Clock } {
     if sampler.top == 0 { return .Disabled }
-    let processors = WindowsProcesses.processor_count(std.u16.MAX) // ALL_PROCESSOR_GROUPS
-    let snapshot = process_snapshot(mut sampler.query)
-    record_processes(mut sampler, move snapshot, processors, memory)
+    let batch = process_batch(sampler.query)
+    apply_process_batch(mut sampler, move batch, memory)
 }
 
-// CPU, GPU, network and individual processes have separate measurement intervals.
+priv struct DeviceBatch {
+    network: Result<Vec<NetworkReading>, u32>
+    network_at_ns: u64
+    disks: Result<Vec<DiskVolume>, u32>
+    gpu: GpuReport
+    gpu_at_ns: u64
+}
+
+priv fn device_batch(mut baseline: NetworkBaseline, mut graphics: GpuSampler) -> DeviceBatch
+    needs { WindowsNetwork, WindowsDisk, WindowsGpu, WindowsGpuCounters, std.Unsafe, std.sys.Clock } {
+    let table = read_network()
+    let network_at_ns = std.sys.Clock.now()
+    let network = record_network(mut baseline, move table, network_at_ns)
+    let disks = read_disks()
+    let gpu = sample_gpu(mut graphics)
+    DeviceBatch { network, network_at_ns, disks, gpu, gpu_at_ns: std.sys.Clock.now() }
+}
+
+// One process task at most. Join before evaluating alerts, recording, or
+// starting another frame. Neither branch assumes it finishes last.
 priv fn sample_system(mut sampler: CpuSampler, mut logical: CoreSampler,
     mut baseline: NetworkBaseline, mut graphics: GpuSampler, mut processes: ProcessSampler) -> SystemSample
     needs { WindowsCpu, WindowsCores, WindowsMemory, WindowsNetwork, WindowsDisk, WindowsProcesses,
-        WindowsGpu, WindowsGpuCounters, std.Unsafe, std.sys.Clock } {
+        WindowsGpu, WindowsGpuCounters, std.Unsafe, std.sys.Clock, std.tasks.Tasks } {
     let counters = read_cpu()
     let cpu_at_ns = std.sys.Clock.now()
+    let cpu = record_cpu(mut sampler, counters, cpu_at_ns)
     let cores = sample_cores(mut logical)
     let cores_at_ns = std.sys.Clock.now()
     let memory = read_memory()
     let memory_at_ns = std.sys.Clock.now()
-    let table = read_network()
-    let network_at_ns = std.sys.Clock.now()
-    let network = record_network(mut baseline, move table, network_at_ns)
-    let cpu = record_cpu(mut sampler, counters, cpu_at_ns)
-    let disks = read_disks()
-    let gpu = sample_gpu(mut graphics)
-    let gpu_at_ns = std.sys.Clock.now()
-    let report = sample_processes(mut processes, memory)
-    let processes_at_ns = std.sys.Clock.now()
-    SystemSample { cpu, cpu_at_ns, cores, cores_at_ns, memory, memory_at_ns, network, network_at_ns,
-        disks, gpu, gpu_at_ns, processes: report, processes_at_ns }
+    let (devices, batch): (DeviceBatch, Option<ProcessBatch>) = if processes.top == 0 {
+        (device_batch(mut baseline, mut graphics), .None)
+    } else {
+        let query = processes.query
+        scope {
+            let task = fork { process_batch(query) }
+            let readings = device_batch(mut baseline, mut graphics)
+            (move readings, .Some(std.tasks.Task.join_ok(move task)))
+        }
+    }
+    let process_start_ns = memory_at_ns
+    let processes_at_ns = devices.gpu_at_ns
+    let report: ProcessReport = if move batch is .Some(result) {
+        process_start_ns = result.started
+        processes_at_ns = result.finished
+        apply_process_batch(mut processes, move result, memory)
+    } else { .Disabled }
+    SystemSample { cpu, cpu_at_ns, cores, cores_at_ns, memory, memory_at_ns,
+        network: move devices.network, network_at_ns: devices.network_at_ns,
+        disks: move devices.disks, gpu: move devices.gpu, gpu_at_ns: devices.gpu_at_ns,
+        processes: report, process_start_ns, processes_at_ns, collected_ns: std.sys.Clock.now() }
 }
 
 @derive(Copy)

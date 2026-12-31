@@ -37,7 +37,7 @@ priv struct ProcessHandle {
     priv raw: u64
 }
 
-priv extern service WindowsProcesses {
+priv shareable extern service WindowsProcesses {
     fn module(@ptr name: [u16]) -> u64 = "GetModuleHandleW"
     fn procedure(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
     fn allocate(flags: u32, bytes: u64) -> u64 = "LocalAlloc"

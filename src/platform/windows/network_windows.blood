@@ -34,7 +34,7 @@ priv struct MibIfRow2 {
     other_out_stats: [u64; 8]
 }
 
-priv extern service WindowsNetwork {
+priv shareable extern service WindowsNetwork {
     fn table(mut address: u64) -> u32 = "GetIfTable2"
     fn free_table(address: u64) = "FreeMibTable"
 }

@@ -1,0 +1,104 @@
+namespace sysmon
+
+// The caller owns all baselines and closes its GPU query. No native
+// resource goes into the dashboard's input or output channel.
+priv struct Samplers {
+    cpu: CpuSampler
+    cores: CoreSampler
+    network: NetworkBaseline
+    processes: ProcessSampler
+    measured_at: u64
+}
+
+priv struct FirstReadings {
+    memory: MemoryReading
+    network: Result<Vec<NetworkReading>, u32>
+    processes: ProcessReport
+    cores: CoreReport
+    gpu: GpuReport
+}
+
+priv fn start_sampling(options: Options, sort: ProcessSort, mut graphics: GpuSampler, redraw: bool)
+    -> (Samplers, FirstReadings)
+    needs { WindowsCpu, WindowsCores, WindowsMemory, WindowsNetwork, WindowsProcesses,
+        WindowsGpu, WindowsGpuCounters, std.Unsafe, std.sys.Clock, std.sys.Stdio } {
+    let gpu = sample_gpu(mut graphics)
+    let first = read_cpu()
+    let measured_at = std.sys.Clock.now()
+    if first is .Err(code) {
+        std.sys.Stdio.eprintln("Initial GetSystemTimes failed (Windows error $code)")
+    }
+    let state = Samplers {
+        cpu: cpu_sampler(first), cores: core_sampler(options.cores != "off"),
+        network: NetworkBaseline { counters: Map.new() },
+        processes: ProcessSampler { top: options.top, sort, previous: Map.new() }, measured_at,
+    }
+    let cores = sample_cores(mut state.cores)
+    let table = read_network()
+    let network = record_network(mut state.network, move table, std.sys.Clock.now())
+    let memory: MemoryReading = if redraw { read_memory() } else { .Invalid }
+    let processes = sample_processes(mut state.processes, memory)
+    (move state, FirstReadings { memory, network, processes, cores, gpu })
+}
+
+priv fn live_writer(options: Options) -> Option<HistoryWriter> needs { WindowsSqlite } fails { HistoryError } {
+    if options.history is .Some(path) {
+        return .Some(open_writer(path, options.history_limit ?? DEFAULT_HISTORY_LIMIT)?)
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct SampleRequest {
+    interval_ms: u64
+    sort: ProcessSort
+}
+
+priv struct LiveFrame {
+    row: HistorySample
+    span: CollectionSpan
+    writing: u64 = 0
+    ready: u64 = 0
+}
+
+priv enum LiveUpdate {
+    Baseline(u64)
+    Frame(LiveFrame)
+}
+
+// One request produces at most one completed frame. A closed channel is
+// normal shutdown. The task result carries any storage failure to main.
+priv fn live_worker(options: Options, sort: ProcessSort, move alarms: AlertMonitor,
+    requests: std.sync.Channel<SampleRequest>, updates: std.sync.Channel<LiveUpdate>)
+    needs { WindowsCpu, WindowsCores, WindowsMemory, WindowsDisk, WindowsNetwork, WindowsProcesses,
+        WindowsGpu, WindowsGpuCounters, WindowsSqlite, std.Unsafe, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { HistoryError } {
+    defer updates.close()
+    let writer = live_writer(options)?
+    defer finish_history(move writer)
+    let graphics = gpu_sampler(options.gpu == "on")
+    defer close_gpu_query(mut graphics.query)
+    let (state, _) = start_sampling(options, sort, mut graphics, false)
+    if updates.send(.Baseline(state.measured_at)).is_err() { return }
+    loop {
+        let request = requests.recv() ?? { return }
+        if requests.is_closed() { return }
+        state.processes.sort = request.sort
+        let capture = if options.profile { std.sys.Clock.now() } else { 0 }
+        let sample = sample_system(mut state.cpu, mut state.cores, mut state.network, mut graphics, mut state.processes)
+        if requests.is_closed() { return }
+        let span = collection_span(sample, capture, state.processes.query.used_basic)
+        sample.alerts = evaluate_alerts(mut alarms, sample)
+        let utc = std.time.format_rfc3339(std.sys.Clock.wall())
+        let previous = state.measured_at
+        state.measured_at = sample.cpu_at_ns
+        let row = history_sample(move sample, move utc, request.interval_ms, previous, true)
+        let frame = LiveFrame { row, span }
+        if writer is .Some(store) {
+            if options.profile { frame.writing = std.sys.Clock.now() }
+            save_dashboard_sample(store, mut frame.row, options.top)?
+        }
+        if options.profile { frame.ready = std.sys.Clock.now() }
+        if updates.send(.Frame(move frame)).is_err() { return }
+    }
+}

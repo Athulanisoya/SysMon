@@ -16,7 +16,7 @@ priv struct MemoryStatusEx {
     avail_extended_virtual: u64 = 0
 }
 
-priv extern service WindowsMemory {
+priv shareable extern service WindowsMemory {
     fn status(mut buffer: MemoryStatusEx) -> i32 = "GlobalMemoryStatusEx"
     fn last_error() -> u32 = "GetLastError"
 }

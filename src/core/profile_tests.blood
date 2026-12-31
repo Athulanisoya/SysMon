@@ -41,18 +41,41 @@ test "profile CPU skips missing intervals and keeps sampled peak working set" {
 test "profile acquisition times cover one frame and do not change disabled reports" {
     let sample = example_frame()
     sample.cpu_at_ns = 500_000_000
-    sample.network_at_ns = 501_000_000
+    sample.memory_at_ns = 501_000_000
+    sample.process_start_ns = 502_000_000
+    sample.collected_ns = 506_000_000
     sample.gpu_at_ns = 503_000_000
     sample.processes_at_ns = 506_000_000
     let p = RunProfile {}
-    profile_collection(mut p, sample, 500_000_000, 0, 500, true)
+    profile_collection(mut p, collection_span(sample, 500_000_000, true), 0, 500)
     assert p.report.collect.count == 0
     p.enabled = true
-    profile_collection(mut p, sample, 500_000_000, 0, 500, true)
+    profile_collection(mut p, collection_span(sample, 500_000_000, true), 0, 500)
     assert p.report.first_sample_ms == .Some(506.0) && p.report.process_source == "basic"
     assert p.report.collect.last_ms == 6.0 && p.report.system.last_ms == 1.0
-    assert p.report.disks_and_gpu.last_ms == 2.0 && p.report.processes.last_ms == 3.0
+    assert p.report.disks_and_gpu.last_ms == 2.0 && p.report.processes.last_ms == 4.0
+    assert p.report.overlap.last_ms == 1.0
     assert !std.json.encode(p.report).contains("file")
+}
+
+test "concurrent overlap is bounded and independent of which read finishes first" (seed: u64, mut t: std.Tape) {
+    let device_end = t.uint_span(1, 1000)
+    let process_start = t.uint_span(0, 1000)
+    let process_end = process_start + t.uint_span(1, 1000)
+    let last = std.num.max(device_end, process_end)
+    let span = CollectionSpan { start: 0, cpu: 0, memory: 0, gpu: device_end * 1_000_000,
+        process_start: process_start * 1_000_000, processes: process_end * 1_000_000,
+        end: (last + 1) * 1_000_000, basic: false, reads: true }
+    let p = begin_profile(true, 0, "dashboard")
+    profile_collection(mut p, span, 0, 100)
+    let overlap = p.report.overlap.last_ms
+    assert overlap <= p.report.disks_and_gpu.last_ms && overlap <= p.report.processes.last_ms
+    assert p.report.collect.last_ms == (last + 1).to_f64()
+    if process_start >= device_end { assert overlap == 0.0 }
+    else { assert overlap == (device_end + process_end - process_start - last).to_f64() }
+    span.reads = false
+    profile_collection(mut p, span, 0, 100)
+    assert p.report.overlap.count == 1 && p.report.processes.count == 1 && p.report.collect.count == 2
 }
 
 test "profile cadence accounting agrees with elapsed whole periods" (seed: u64, mut t: std.Tape) {

@@ -13,7 +13,9 @@ priv struct GpuCounterItem {
     multi: u32 = 0
 }
 
-priv extern service WindowsGpuCounters {
+// Only the sampling task opens, collects and closes its PDH query. The
+// binding can be invoked on a worker. Handles never enter a shared frame.
+priv shareable extern service WindowsGpuCounters {
     fn open(source: Option<std.ffi.Ptr<u16>>, data: u64, mut query: u64) -> u32 = "PdhOpenQueryW"
     fn add(query: u64, @ptr path: [u16], data: u64, mut counter: u64) -> u32 = "PdhAddEnglishCounterW"
     fn collect(query: u64) -> u32 = "PdhCollectQueryData"
