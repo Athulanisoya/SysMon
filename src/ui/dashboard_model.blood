@@ -22,6 +22,7 @@ priv struct ChartPoint {
     gpu: Option<f64> = .None
     disk: Option<f64> = .None
     network: Option<TransferRates> = .None
+    hardware: HardwareSample = HardwareSample {}
 }
 
 priv struct Dashboard {
@@ -42,6 +43,7 @@ priv struct Dashboard {
     shown_id: i64 = 0
     overview_limit: u64 = 5
     explorer: Explorer = Explorer {}
+    hardware: Hardware = Hardware {}
 }
 
 priv fn new_dashboard(ms: u64, sort: ProcessSort, recording: bool) -> Dashboard {
@@ -81,7 +83,7 @@ priv fn valid_usage(value: f64) -> bool {
 }
 
 priv fn chart_point(row: HistorySample, id: i64, utc_ms: i64) -> ChartPoint {
-    let point = ChartPoint { id, utc_ms, alerts: row.alerts.len() }
+    let point = ChartPoint { id, utc_ms, alerts: row.alerts.len(), hardware: hardware_sample(row) }
     if row.cpu_percent is .Some(cpu) && valid_usage(cpu) { point.cpu = .Some(cpu) }
     if row.cores is .Some(cores) { point.cpu_detail = "${cores.len()} logical processors" }
     if row.memory is .Some(m) && valid_usage(m.percent) {
@@ -131,13 +133,15 @@ priv fn append_point(mut state: Dashboard, move point: ChartPoint, interval_ms: 
         point.at_ms = prev.at_ms + elapsed
         point.gap = delta <= 0 || elapsed > 3 * step
     }
+    let expired: Option<u64> = .None
     if state.points.len() == CHART_LIMIT {
-        let _ = state.points.pop_front()
+        if state.points.pop_front() is .Some(old) { expired = .Some(old.at_ms) }
         if state.cursor is .Some(index) {
             state.cursor = .Some(if index > 0 { index - 1 } else { 0 })
             if state.pinned_end > 0 { state.pinned_end -= 1 }
         }
     }
+    remember_hardware(mut state.hardware, point, expired)
     state.points.push_back(move point)
 }
 

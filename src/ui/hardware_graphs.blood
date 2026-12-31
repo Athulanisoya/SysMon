@@ -1,0 +1,145 @@
+namespace sysmon
+
+// All panels use the overview's time window. Only the focused graph
+// scrubs, so clicking a thumbnail never changes the inspected timestamp.
+priv fn device_graph(mut v: ui.View<DashMsg>, state: Dashboard, h: HardwareSample,
+    id: DeviceId, width: f32, extra: f32) {
+    let window = chart_window(state)
+    let sensor = state.hardware.sensor
+    let group = device_group(id)
+    let ink = sensor_ink(group, sensor)
+    let data = build_series(state, window, .Device(id, sensor))
+    let scale = sensor_scale(data, sensor, state.fit)
+    let area = plot_area(state, window, ui.Size.new(width - 36.0, 196.0 + extra), scale)
+    let box = panel(mut v)
+    v.col("focus", ui.Box { style: box, gap: 10.0 }) { mut v =>
+        let title = caption(mut v, 19.0, INK, true)
+        let small = caption(mut v, 12.5, MUTED, false)
+        let stat = caption(mut v, 13.0, INK, true)
+        v.row("heading", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            let room = ((width - 130.0) / 11.0).to_u64()
+            v.text_box("name", fit_label(device_label(h, id), room), .Fill, ui.Sizing.fixed(28.0), title)
+            timeline_button(mut v, "Fit", state.fit, .Fit)
+        }
+        v.row("details", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("identity", device_context(h, id), small)
+            if sensor_alert(id, sensor) is .Some(key) && h.marks.contains(key) {
+                let notice = caption(mut v, 12.5, GOLD, true)
+                v.text("alert", "Alert event", notice)
+            }
+        }
+        v.row("metric", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            marker(mut v, "dot", color(ink))
+            v.text("label", sensor_label(group, sensor), stat)
+            let number = caption(mut v, 21.0, ink, true)
+            v.text("value", sensor_text(sensor, data.selected), number)
+            v.spacer("space", .Fill, .Hug)
+            if data.count > 0 {
+                let low = sensor_text(sensor, .Some(scale.bottom))
+                let high = sensor_text(sensor, .Some(scale.top))
+                v.text("scale", "$low – $high", small)
+            }
+        }
+        if data.count == 0 {
+            let message = if sensor == .Temperature { "No GPU temperature readings in this range." }
+                else { "No readings for this metric in the selected range." }
+            v.col("empty", ui.Box { h: ui.Sizing.fixed(area.size.h), align: .Center, justify: .Center }) { mut v =>
+                v.text("message", message, small)
+            }
+        } else {
+            v.canvas_static("device", area.size) { mut c =>
+                chart_grid(mut c, area.size, 4)
+                if state.cursor.is_some() { cursor_rule(mut c, area) }
+                plot_series(mut c, data, area, color(ink), true)
+                if sensor_alert(id, sensor) is .Some(key) {
+                    alert_marks(mut c, state, window, area.size.w, .Some(key))
+                }
+            }
+            scrub_graph(mut v, area.size.w)
+        }
+        v.row("axis", ui.Box { justify: .SpaceBetween }) { mut v =>
+            let start = if window.span_ms == 0 { "" } else { chart_time(state, window.first, false) }
+            v.text("start", start, small)
+            v.text("samples", "${data.count} of ${window.last - window.first + 1} samples", small)
+            v.text("end", chart_time(state, window.last, false), small)
+        }
+        if data.count > 0 {
+            v.row("stats", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("min", "Min  ${sensor_text(sensor, .Some(data.low))}", stat)
+                v.text("avg", "Avg  ${sensor_text(sensor, .Some(data.mean))}", stat)
+                let peak = sensor_text(sensor, .Some(data.high))
+                timeline_button(mut v, "Peak  $peak  ↗", state.cursor == .Some(data.peak_index), .Peak(data.peak_index))
+            }
+        } else {
+            v.spacer("stats", .Fill, ui.Sizing.fixed(29.0))
+        }
+    }
+}
+
+priv fn hardware_tile(mut v: ui.View<DashMsg>, state: Dashboard, id: DeviceId,
+    sensor: Sensor, active: bool, width: f32) {
+    let group = device_group(id)
+    let label = if id is .Core(i) { "CPU $i" } else { sensor_label(group, sensor) }
+    let window = chart_window(state)
+    let data = build_series(state, window, .Device(id, sensor))
+    let ink = sensor_ink(group, sensor)
+    let tint = color(ink)
+    let box = v.style(ui.Style {
+        bg: .Some(if active { ui.Color.mix_srgb(color(0x161e2b), tint, 0.08) } else { color(0x111924) }),
+        hover_bg: .Some(color(0x243649)), radius: 9.0, border_w: 1.0,
+        border: .Some(if active { tint } else { color(0x2b3647) }), hover_border: .Some(tint),
+        pad: ui.Insets.xy(11.0, 8.0),
+    })
+    v.col(label, ui.Box { gap: 6.0, style: box }) { mut v =>
+        let text = caption(mut v, 12.5, if active { INK } else { MUTED }, true)
+        let value = caption(mut v, 13.0, ink, true)
+        v.row("heading", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("label", label, text)
+            v.text("value", sensor_text(sensor, data.selected), value)
+        }
+        let size = ui.Size.new(width - 22.0, if group == .Cpu { 35.0 } else { 60.0 })
+        let scale = sensor_scale(data, sensor, state.fit)
+        let area = plot_area(state, window, size, scale)
+        v.canvas_static("trend", size) { mut c =>
+            chart_grid(mut c, size, 1)
+            if state.cursor.is_some() { cursor_rule(mut c, area) }
+            plot_series(mut c, data, area, tint, true)
+        }
+    }
+    if group == .Cpu { v.on_click(.Hardware(.Pick(id))) }
+    else { v.on_click(.Hardware(.Measure(sensor))) }
+}
+
+priv fn device_pager(mut v: ui.View<DashMsg>, count: u64, page: u64) {
+    let last = (count - 1) / DEVICE_PAGE
+    if last == 0 { return }
+    let text = caption(mut v, 12.5, MUTED, false)
+    v.spacer("space", .Fill, .Hug)
+    if page > 0 { timeline_button(mut v, "‹", false, .Hardware(.Page(page - 1))) }
+    v.text("page", "${page + 1} / ${last + 1}", text)
+    if page < last { timeline_button(mut v, "›", false, .Hardware(.Page(page + 1))) }
+}
+
+priv fn device_tiles(mut v: ui.View<DashMsg>, state: Dashboard, ids: [DeviceId],
+    selected: DeviceId, page: u64, width: f32) {
+    let group = state.hardware.group
+    let style = panel(mut v)
+    v.col("tiles", ui.Box { style, w: ui.Sizing.fixed(width), gap: 9.0 }) { mut v =>
+        let heading = caption(mut v, 15.0, INK, true)
+        if group == .Cpu {
+            v.row("header", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.text("title", "Logical CPUs", heading)
+                device_pager(mut v, ids.len(), page)
+            }
+            let start = page * DEVICE_PAGE
+            for i in start..std.num.min(start + DEVICE_PAGE, ids.len()) {
+                hardware_tile(mut v, state, ids[i], .Load, ids[i] == selected, width - 36.0)
+            }
+        } else {
+            v.text("title", "Metrics", heading)
+            for sensor in device_sensors(group) {
+                hardware_tile(mut v, state, selected, sensor, sensor == state.hardware.sensor, width - 36.0)
+            }
+        }
+    }
+}

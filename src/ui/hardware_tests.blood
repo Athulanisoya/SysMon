@@ -1,0 +1,159 @@
+namespace sysmon
+
+test "hardware device graph keeps identity gaps zeroes and pinned cursor values" {
+    let state = new_dashboard(1000, .Cpu, false)
+    for i in 0..5 {
+        let link = test_network_reading()
+        link.luid = 9
+        link.rates = .Some(TransferRates { download: 10000.0, upload: 0.0 })
+        let target = test_network_reading()
+        target.rates = .Some(TransferRates { download: i.to_f64(), upload: 2.0 })
+        let row = example_history("2026-01-01T00:00:0${i}Z")
+        row.network = if i == 1 { .Some([move link]) }
+            else if i % 2 == 0 { .Some([move target, move link]) }
+            else { .Some([move link, move target]) }
+        update_dashboard(mut state, move row)
+    }
+    inspect_sample(mut state, 3)
+    let data = build_series(state, chart_window(state), .Device(.Link(1), .Download))
+    assert data.count == 4 && data.low == 0.0 && data.high == 4.0 && data.selected == .Some(3.0)
+    assert data.vertices[1].run != data.vertices[0].run
+    assert data.peak_index == 4 && state.points.back() is .Some(p) && p.network is .Some(r) && r.download == 10004.0
+    let cmds = dash_update(mut state, .Hardware(.Open), ui.Cmds.new<DashMsg>())
+    cmds = dash_update(mut state, .Hardware(.Group(.Network)), move cmds)
+    cmds = dash_update(mut state, .Hardware(.Pick(.Link(1))), move cmds)
+    assert state.hardware.selected == .Some(.Link(1)) && state.hardware.sensor == .Download
+    cmds = dash_update(mut state, .Peak(data.peak_index), move cmds)
+    let _ = dash_update(mut state, .Hardware(.Back), move cmds)
+    assert !state.hardware.open && state.cursor == .Some(4)
+}
+
+test "hardware inventory follows the bounded history and expires only the last observation" {
+    let state = new_dashboard(1000, .Cpu, false)
+    append_point(mut state, chart_point(example_history("first"), 1, 0), 1000)
+    for i in 1..CHART_LIMIT { timed_point(mut state, i.to_i64() * 1000, .None) }
+    assert state.hardware.seen.contains(.Drive(67))
+    let p = ChartPoint { utc_ms: CHART_LIMIT.to_i64() * 1000 }
+    p.hardware.links.push(test_network_reading())
+    append_point(mut state, move p, 1000)
+    assert !state.hardware.seen.contains(.Drive(67)) && state.hardware.seen.len() == 1
+    assert state.hardware.seen.contains(.Link(1))
+}
+
+test "hardware fit keeps distinct scale labels for flat counters and fits non-percentage peaks" {
+    for value in [0.0f64, 1500.0, 545136836608.0, 1099511627776.0] {
+        let data = Series { low: value, high: value, count: 1 }
+        let scale = sensor_scale(data, .Available, true)
+        assert scale.bottom >= 0.0 && scale.bottom <= value && scale.top > value
+        assert sensor_text(.Available, .Some(scale.bottom)) != sensor_text(.Available, .Some(scale.top))
+    }
+    let busy = Series { count: 2, low: 51.0, high: 121.0 }
+    assert sensor_scale(busy, .Temperature, true).top > 121.0
+    assert sensor_text(.Temperature, .None) == "N/A"
+    assert sensor_text(.Upload, .Some(2048.0)) == "2.00 KiB/s"
+    assert hardware_bytes(.Some(1048576), .None) == "1.00 MiB / N/A"
+}
+
+test "hardware grid and preview pages stay together with many logical processors" {
+    let state = new_dashboard(500, .Memory, false)
+    let row = example_history("2026-01-01T00:00:00Z")
+    row.cores = .Some(Vec.filled<Option<f64>>(53, .Some(100.0)))
+    update_dashboard(mut state, move row)
+    hardware_action(mut state.hardware, .Open)
+    hardware_action(mut state.hardware, .Pick(.Core(32)))
+    assert state.hardware.page == 5
+    hardware_action(mut state.hardware, .Page(8))
+    hardware_action(mut state.hardware, .Page(std.u64.MAX))
+    assert state.hardware.page == 8 && state.hardware.selected == .Some(.Core(48))
+    let v = ui.View.empty<DashMsg>(900.0, 600.0)
+    dash_draw(state, mut v)
+    v.finish_build()
+    assert v.node_count() > 0
+    hardware_action(mut state.hardware, .Group(.Gpu))
+    hardware_action(mut state.hardware, .Measure(.Temperature))
+    hardware_action(mut state.hardware, .Measure(.Upload))
+    assert state.hardware.sensor == .Temperature && state.hardware.selected.is_none() && state.hardware.page == 0
+}
+
+test "hardware builds every group and sensor on compact and wide dashboards" {
+    let state = new_dashboard(500, .Cpu, false)
+    state.hardware.open = true
+    for width in [600.0f32, 1080.0f32] {
+        let row = example_history("2026-01-01T00:00:00Z")
+        row.alerts.push(test_alert(.Active))
+        update_dashboard(mut state, move row)
+        for group in [DeviceGroup.Cpu, DeviceGroup.Memory, DeviceGroup.Gpu, DeviceGroup.Disk, DeviceGroup.Network] {
+            hardware_action(mut state.hardware, .Group(group))
+            for sensor in device_sensors(group) {
+                hardware_action(mut state.hardware, .Measure(sensor))
+                let v = ui.View.empty<DashMsg>(width, 700.0)
+                dash_draw(state, mut v)
+                v.finish_build()
+                assert v.node_count() > 0
+            }
+        }
+    }
+}
+
+test "hardware disabled collectors and partial data have explicit missing states" {
+    let state = new_dashboard(1000, .Cpu, false)
+    state.hardware.open = true
+    let frame = example_frame()
+    frame.cores = .Disabled
+    frame.gpu = .Disabled
+    let row = history_sample(move frame, "2026-01-01T12:34:50Z", 1000, 0)
+    let h = hardware_sample(row)
+    assert hardware_empty(h, .Cpu).contains("disabled") && hardware_empty(h, .Gpu).contains("disabled")
+    update_dashboard(mut state, move row)
+    assert device_ids(state.hardware).is_empty()
+    let v = ui.View.empty<DashMsg>(600.0, 480.0)
+    dash_draw(state, mut v)
+    v.finish_build()
+    assert v.node_count() > 0
+}
+
+test "hardware replay pages rebuild the inventory and keep the chosen GPU across order changes" {
+    provide { WindowsSqlite, std.Unsafe } {
+        let writer = open_writer(":memory:", 10)?
+        defer close_writer(move writer)
+        for i in 1..=3 {
+            let row = example_history("2026-01-01T09:00:0${i}Z")
+            let other = example_gpu_reading()
+            other.adapter.id.luid = i
+            let selected = example_gpu_reading()
+            selected.percent = .Some(i.to_f64())
+            row.gpus = if i == 3 { .Some([move selected, move other]) } else { .Some([move other, move selected]) }
+            save_history(writer, row)?
+        }
+        let state = new_dashboard(500, .Cpu, false)
+        state.replay = true
+        state.hardware.open = true
+        hardware_action(mut state.hardware, .Group(.Gpu))
+        load_replay_page(mut state, writer.db, 3, 2)?
+        let id = DeviceId.Gpu(42, 1)
+        hardware_action(mut state.hardware, .Pick(id))
+        inspect_sample(mut state, 0)
+        assert sync_replay(mut state, writer.db)?
+        let series = build_series(state, chart_window(state), .Device(id, .Load))
+        assert series.selected == .Some(2.0) && series.high == 3.0 && device_ids(state.hardware).len() == 3
+        state.page = 1
+        load_replay_page(mut state, writer.db, 3, 2)?
+        assert state.hardware.selected == .Some(id) && device_ids(state.hardware).len() == 2
+        assert !state.hardware.seen.contains(.Gpu(3, 1))
+        assert build_series(state, chart_window(state), .Device(id, .Load)).selected == .Some(1.0)
+    }
+}
+
+test "hardware CLI supports replay and rejects conflicting modes before opening the window" {
+    let args = cli.parse<Options>(["--hardware", "--replay", "saved.db"])?
+    assert args.hardware && args.replay.is_some()
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test } {
+        for flags in [["--gui", "--hardware", "--explorer"], ["--hardware", "--history-last", "1"]] {
+            std.sys.Env.Test.clear_args()
+            for arg in flags { std.sys.Env.Test.push_arg(arg) }
+            assert main() == 2
+        }
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--hardware cannot be combined with --history-last")
+        assert std.sys.Clock.Test.reading() == 0
+    }
+}

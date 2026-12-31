@@ -8,7 +8,9 @@ priv struct Options {
     gui: bool
     @cli.Command(help: "Open the native dashboard in Process Explorer")
     explorer: bool
-    @cli.Command(help: "Browse a recorded SysMon database read-only (requires --gui or --explorer)")
+    @cli.Command(help: "Open the native dashboard on device-specific hardware graphs")
+    hardware: bool
+    @cli.Command(help: "Browse recorded history read-only (use --gui, --hardware or --explorer)")
     replay: Option<str>
     @cli.Command(short: "i", long: "interval-ms", default: "1000", help: "Refresh interval in milliseconds (100 to 60000)")
     interval_ms: u64
@@ -69,7 +71,7 @@ priv fn monitor(options: Options, sort: ProcessSort, move alarms: AlertMonitor)
         WindowsGpu, WindowsGpuCounters, WindowsConsole, WindowsSqlite, ui.WindowHost, std.Unsafe, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, HistoryError, DashboardError } {
     if options.replay is .Some(path) {
-        replay_dashboard(path, options.explorer)?
+        replay_dashboard(path, options.explorer, options.hardware)?
         return
     }
     if options.history is .Some(path) && options.history_last is .Some(count) {
@@ -155,7 +157,11 @@ priv fn monitor(options: Options, sort: ProcessSort, move alarms: AlertMonitor)
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     try {
         let options = cli.parse<Options>(std.os.args())?
-        if options.explorer { options.gui = true }
+        if options.explorer && options.hardware {
+            std.sys.Stdio.eprintln("Choose one starting view, --hardware or --explorer")
+            return 2
+        }
+        if options.explorer || options.hardware { options.gui = true }
         if options.interval_ms < 100 || options.interval_ms > 60_000 {
             std.sys.Stdio.eprintln("--interval-ms must be between 100 and 60000")
             return 2
@@ -181,7 +187,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
             return 2
         }
         if options.gui && options.history_last.is_some() {
-            let flag = if options.explorer { "--explorer" } else { "--gui" }
+            let flag = if options.explorer { "--explorer" } else if options.hardware { "--hardware" } else { "--gui" }
             std.sys.Stdio.eprintln("$flag cannot be combined with --history-last")
             return 2
         }
@@ -195,7 +201,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
                 || options.history.is_some() || options.count.is_some() || !alarms.limits.is_empty()
                 || options.interval_ms != 1000 || options.top != 5 || options.sort != "cpu"
                 || options.cores != "auto" || options.gpu != "on" {
-                std.sys.Stdio.eprintln("Use --gui or --explorer with --replay FILE and no live monitoring options")
+                std.sys.Stdio.eprintln("Use --gui, --hardware or --explorer with --replay FILE and no live monitoring options")
                 return 2
             }
         }
@@ -212,7 +218,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
             2
         },
         DashboardError {} => {
-            std.sys.Stdio.eprintln("SysMon could not open the native dashboard. Check Windows graphics support or run without --gui or --explorer.")
+            std.sys.Stdio.eprintln("SysMon could not open the native dashboard. Check Windows graphics support or use the terminal view.")
             1
         },
         HistoryError { operation, code } => {

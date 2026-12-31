@@ -75,10 +75,12 @@ priv fn cursor_rule(mut c: ui.canvas.Ctx, area: PlotArea) {
     stroke(mut c, x, 2.0, x, area.size.h - 2.0, 1.0, color(MUTED))
 }
 
-priv fn alert_marks(mut c: ui.canvas.Ctx, state: Dashboard, window: ChartWindow, width: f32) {
+priv fn alert_marks(mut c: ui.canvas.Ctx, state: Dashboard, window: ChartWindow, width: f32,
+    target: Option<AlertKey> = .None) {
     let next: f32 = 0.0
     for i in window.first..=window.last {
         if state.points.get(i) is .Some(p) && p.alerts > 0 {
+            if target is .Some(key) && !p.hardware.marks.contains(key) { continue }
             let x = graph_x(p.at_ms - window.start_ms, window.span_ms, width)
             if x >= next {
                 stroke(mut c, x, 0.0, x, 6.0, 2.0, color(GOLD))

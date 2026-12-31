@@ -1,0 +1,108 @@
+namespace sysmon
+
+priv const DEVICE_PAGE: u64 = 6
+
+@derive(Copy)
+priv enum HardwareAction { Open, Back, Group(DeviceGroup), Pick(DeviceId), Measure(Sensor), Page(u64) }
+
+priv struct Hardware {
+    open: bool = false
+    group: DeviceGroup = .Cpu
+    selected: Option<DeviceId> = .None
+    sensor: Sensor = .Load
+    page: u64 = 0
+    seen: Map<DeviceId, u64> = Map.new()
+}
+
+// Keep disconnected devices selectable while they still have history.
+// The last observation time also expires stale entries on buffer eviction.
+priv fn remember_hardware(mut view: Hardware, point: ChartPoint, expired: Option<u64>) {
+    let h = point.hardware
+    let at = point.at_ms
+    for i in 0..h.cores.len() { view.seen.insert(.Core(i), at) }
+    if h.memory.is_some() { view.seen.insert(.Ram, at) }
+    for g in h.gpus { view.seen.insert(.Gpu(g.adapter.id.luid, g.adapter.id.physical), at) }
+    for d in h.disks { if drive_id(d) is .Some(id) { view.seen.insert(id, at) } }
+    for link in h.links { view.seen.insert(.Link(link.luid), at) }
+    if expired is .Some(cutoff) {
+        let stale: Vec<DeviceId> = []
+        for key in view.seen.keys_view() {
+            if view.seen.get_view(key) is .Some(last) && last <= cutoff { stale.push(key) }
+        }
+        for key in stale { let _ = view.seen.shift_remove(key) }
+    }
+}
+
+priv fn device_ids(view: Hardware) -> Vec<DeviceId> {
+    let ids: Vec<DeviceId> = []
+    for key in view.seen.keys_view() {
+        if device_group(key) == view.group { ids.push(key) }
+    }
+    ids
+}
+
+priv fn device_sensors(group: DeviceGroup) -> Vec<Sensor> {
+    match group {
+        .Cpu => [.Load],
+        .Memory | .Disk => [.Load, .Used, .Available],
+        .Gpu => [.Load, .Dedicated, .Shared, .Temperature],
+        .Network => [.Download, .Upload],
+    }
+}
+
+priv fn hardware_action(mut view: Hardware, action: HardwareAction) {
+    match action {
+        .Open => { view.open = true },
+        .Back => { view.open = false },
+        .Group(group) => {
+            view.group = group
+            view.selected = .None
+            view.page = 0
+            view.sensor = device_sensors(group)[0]
+        },
+        .Pick(id) => {
+            if device_group(id) != view.group || !view.seen.contains(id) { return }
+            let ids = device_ids(view)
+            for i in 0..ids.len() {
+                if ids[i] == id {
+                    view.selected = .Some(id)
+                    view.page = i / DEVICE_PAGE
+                    break
+                }
+            }
+        },
+        .Measure(sensor) => {
+            if device_sensors(view.group).contains(sensor) { view.sensor = sensor }
+        },
+        .Page(index) => {
+            let ids = device_ids(view)
+            if !ids.is_empty() && index <= (ids.len() - 1) / DEVICE_PAGE {
+                view.page = index
+                view.selected = .Some(ids[index * DEVICE_PAGE])
+            }
+        },
+    }
+}
+
+priv fn sensor_scale(data: Series, sensor: Sensor, fit: bool) -> ChartScale {
+    if sensor == .Load { return usage_scale(data, fit) }
+    // A flat 500 GiB drive with one byte of padding would print the same
+    // limit twice. Leave at least one display increment on either side.
+    let floor = if sensor == .Temperature { 0.5 } else { 1.0 }
+    if fit && sensor != .Temperature {
+        let unit = 1.0
+        for _ in 0..8 {
+            if data.high < unit * 1024.0 { break }
+            unit *= 1024.0
+        }
+        if unit > 1.0 { floor = unit * 0.01 }
+    }
+    let pad = if fit { (data.high - data.low) * 0.08 } else { data.high * 0.06 }
+    let margin = if pad > floor { pad } else { floor }
+    let low = if fit && data.low > margin { data.low - margin } else { 0.0 }
+    let high = data.high + margin
+    if low >= high || !std.f64.is_finite(high) {
+        return ChartScale { top: if data.high > 1.0 { data.high } else { 1.0 } }
+    }
+    ChartScale { bottom: low, top: high }
+}

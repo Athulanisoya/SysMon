@@ -1,0 +1,142 @@
+namespace sysmon
+
+// Device identities follow the fields saved in the v1 history format.
+// Display names and order may change during a recording.
+@derive(Copy, Eq, Hash)
+priv enum DeviceId { Core(u64), Ram, Gpu(u64, u32), Drive(u8), Link(u64) }
+
+@derive(Copy, Eq)
+priv enum DeviceGroup { Cpu, Memory, Gpu, Disk, Network }
+
+@derive(Copy, Eq)
+priv enum Sensor { Load, Used, Available, Dedicated, Shared, Temperature, Download, Upload }
+
+priv fn device_group(id: DeviceId) -> DeviceGroup {
+    match id {
+        .Core(_) => .Cpu,
+        .Ram => .Memory,
+        .Gpu(_, _) => .Gpu,
+        .Drive(_) => .Disk,
+        .Link(_) => .Network,
+    }
+}
+
+// No process lists or alert text are retained on the hardware timeline.
+priv struct HardwareSample {
+    cores: Vec<Option<f64>> = []
+    memory: Option<MemoryStats> = .None
+    gpus: Vec<GpuReading> = []
+    disks: Vec<HistoryDisk> = []
+    links: Vec<NetworkReading> = []
+    marks: Vec<AlertKey> = []
+    cores_off: bool = false
+    gpu_off: bool = false
+}
+
+priv fn hardware_sample(row: HistorySample) -> HardwareSample {
+    let h = HardwareSample { memory: row.memory }
+    if row.cores is .Some(values) { h.cores = values.clone() }
+    else { h.cores_off = !row.issues.contains("cores") }
+    if row.gpus is .Some(cards) { h.gpus = cards.clone() }
+    else { h.gpu_off = !row.issues.contains("gpu") }
+    if row.disks is .Some(volumes) { h.disks = volumes.clone() }
+    if row.network is .Some(interfaces) { h.links = interfaces.clone() }
+    for alert in row.alerts {
+        match alert.key.metric {
+            .ProcessCpu | .ProcessMemory | .Cpu => (),
+            _ => h.marks.push(alert.key),
+        }
+    }
+    h
+}
+
+priv fn drive_id(disk: HistoryDisk) -> Option<DeviceId> {
+    if disk.drive.len() != 2 || disk.drive.byte(1) != 58 { return .None }
+    let letter = disk.drive.byte(0)
+    if letter < 65 || letter > 90 { return .None }
+    .Some(.Drive(letter))
+}
+
+// Borrow device records directly from the inspected chart point.
+@derive(Copy)
+priv enum DeviceReading {
+    Core(Option<f64>), Ram(MemoryStats), Gpu(view GpuReading),
+    Drive(view HistoryDisk), Link(view NetworkReading),
+}
+
+priv fn device_reading(h: HardwareSample, id: DeviceId) -> Option<DeviceReading> {
+    match id {
+        .Core(i) => { if i < h.cores.len() { return .Some(.Core(h.cores[i])) } },
+        .Ram => { if h.memory is .Some(m) { return .Some(.Ram(m)) } },
+        .Gpu(luid, physical) => {
+            for g in h.gpus {
+                if g.adapter.id.luid == luid && g.adapter.id.physical == physical { return .Some(.Gpu(g)) }
+            }
+        },
+        .Drive(_) => {
+            for d in h.disks { if drive_id(d) == .Some(id) { return .Some(.Drive(d)) } }
+        },
+        .Link(luid) => {
+            for link in h.links { if link.luid == luid { return .Some(.Link(link)) } }
+        },
+    }
+    .None
+}
+
+priv fn capacity_value(sensor: Sensor, percent: f64, used: u64, available: u64) -> Option<f64> {
+    match sensor {
+        .Load => .Some(percent),
+        .Used => .Some(used.to_f64()),
+        .Available => .Some(available.to_f64()),
+        _ => .None,
+    }
+}
+
+priv fn sensor_value(reading: DeviceReading, sensor: Sensor) -> Option<f64> {
+    match reading {
+        .Core(value) => if sensor == .Load { value } else { .None },
+        .Ram(m) => capacity_value(sensor, m.percent, m.used, m.available),
+        .Drive(d) => if d.capacity is .Some(c) { capacity_value(sensor, c.percent, c.used, c.available) } else { .None },
+        .Gpu(g) => match sensor {
+            .Load => g.percent,
+            .Temperature => g.adapter.temperature,
+            .Dedicated => if g.dedicated is .Some(b) { .Some(b.to_f64()) } else { .None },
+            .Shared => if g.shared is .Some(b) { .Some(b.to_f64()) } else { .None },
+            _ => .None,
+        },
+        .Link(link) => {
+            let .Some(rates) = link.rates else { return .None }
+            match sensor {
+                .Download => .Some(rates.download),
+                .Upload => .Some(rates.upload),
+                _ => .None,
+            }
+        },
+    }
+}
+
+priv fn device_value(h: HardwareSample, id: DeviceId, sensor: Sensor) -> Option<f64> {
+    let .Some(reading) = device_reading(h, id) else { return .None }
+    let .Some(x) = sensor_value(reading, sensor) else { return .None }
+    if !std.f64.is_finite(x) || x < 0.0 { return .None }
+    if sensor == .Load && x > 100.0 { return .None }
+    if sensor == .Temperature && (x == 0.0 || x > 200.0) { return .None }
+    .Some(x)
+}
+
+priv fn sensor_alert(id: DeviceId, sensor: Sensor) -> Option<AlertKey> {
+    match id {
+        .Core(i) => .Some(AlertKey { metric: .Core, id: i }),
+        .Ram => .Some(AlertKey { metric: .Memory }),
+        .Drive(letter) => .Some(AlertKey { metric: .Disk, id: letter.to_u64() }),
+        .Gpu(luid, physical) => {
+            let metric: AlertMetric = if sensor == .Temperature { .GpuTemp } else { .Gpu }
+            if sensor != .Temperature && sensor != .Load { return .None }
+            .Some(AlertKey { metric, id: luid, instance: physical.to_u64() })
+        },
+        .Link(luid) => {
+            let metric: AlertMetric = if sensor == .Upload { .Upload } else { .Download }
+            .Some(AlertKey { metric, id: luid })
+        },
+    }
+}

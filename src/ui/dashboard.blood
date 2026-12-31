@@ -5,6 +5,7 @@ priv struct DashboardError {}
 
 priv enum DashMsg {
     Explore(ExplorerAction), Search(ui.FieldChange),
+    Hardware(HardwareAction),
     Select(ChartMetric), Refresh, Sort, Close, Range(u64), Fit, Scrub(f32), Peak(u64),
     Previous, Next, First, Latest, Hold, Older, Newer,
 }
@@ -12,6 +13,7 @@ priv enum DashMsg {
 priv fn dash_update(mut state: Dashboard, move msg: DashMsg, move cmds: ui.Cmds<DashMsg>) -> ui.Cmds<DashMsg> {
     match move msg {
         .Explore(action) => explorer_action(mut state.explorer, state.row, action),
+        .Hardware(action) => hardware_action(mut state.hardware, action),
         .Search(change) => explorer_edit(mut state.explorer, state.row, change),
         .Select(metric) => { state.selected = metric },
         .Refresh => { state.interval_ms = next_refresh(state.interval_ms, state.initial_ms) },
@@ -42,6 +44,8 @@ priv fn dash_draw(state: Dashboard, mut v: ui.View<DashMsg>) {
     if state.explorer.open {
         if state.explorer.selected.is_some() { v.key(.Escape, ui.Mods {}, .Explore(.Dismiss)) }
         else { v.key(.Escape, ui.Mods {}, .Explore(.Back)) }
+    } else if state.hardware.open {
+        v.key(.Escape, ui.Mods {}, .Hardware(.Back))
     } else { v.key(.Escape, ui.Mods {}, .Close) }
     if !state.explorer.open || state.replay {
         v.key(.Left, ui.Mods {}, .Previous)
@@ -60,6 +64,8 @@ priv fn dash_draw(state: Dashboard, mut v: ui.View<DashMsg>) {
         dashboard_header(mut v, state)
         if state.explorer.open {
             draw_explorer(mut v, state, compact)
+        } else if state.hardware.open {
+            draw_hardware(mut v, state, inside, compact, extra)
         } else {
             v.scroll("body", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
                 cards(mut v, state, inside, compact)
@@ -115,6 +121,7 @@ priv fn run_dashboard(options: Options, writer: Option<HistoryWriter>, start_ns:
     let state = new_dashboard(options.interval_ms, processes.sort, writer.is_some())
     state.overview_limit = options.top
     state.explorer.open = options.explorer
+    state.hardware.open = options.hardware
     if processes.sort == .Memory { state.explorer.order = process_order_for(.WorkingSet) }
     let measured_at = start_ns
     paint_dashboard(mut host.window, mut host.scene, state)

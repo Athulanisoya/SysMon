@@ -1,0 +1,167 @@
+namespace sysmon
+
+priv fn hardware_tabs(mut v: ui.View<DashMsg>, view: Hardware) {
+    v.row("categories", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        let heading = caption(mut v, 21.0, INK, true)
+        v.text("title", "Hardware", heading)
+        v.spacer("space", .Fill, .Hug)
+        for group in [DeviceGroup.Cpu, DeviceGroup.Memory, DeviceGroup.Gpu, DeviceGroup.Disk, DeviceGroup.Network] {
+            let label = match group {
+                .Cpu => "CPU", .Memory => "Memory", .Gpu => "GPU", .Disk => "Drives", .Network => "Network",
+            }
+            timeline_button(mut v, label, view.group == group, .Hardware(.Group(group)))
+        }
+    }
+}
+
+// Show a bounded group of 24 logical processors. Paging the mini graphs
+// advances the grid too on machines with more than 24 logical processors.
+priv fn processor_tiles(mut v: ui.View<DashMsg>, point: ChartPoint, ids: [DeviceId], selected: DeviceId, page: u64) {
+    let start = page / 4 * 24
+    let end = std.num.min(ids.len(), start + 24)
+    let title = caption(mut v, 15.0, INK, true)
+    let muted = caption(mut v, 13.0, MUTED, false)
+    v.row("heading", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("title", "Processor activity", title)
+        v.text("total", "Overall   ${process_percent(point.cpu)}", muted)
+    }
+    for line in 0..((end - start + 5) / 6) {
+        v.row_ix(line, ui.Box { gap: 5.0 }) { mut v =>
+            for column in 0..6 {
+                let index = start + line * 6 + column
+                if index >= end {
+                    v.spacer("space-$column", .Fill, .Hug)
+                    continue
+                }
+                let id = ids[index]
+                let .Core(i) = id else { continue }
+                let cpu = device_value(point.hardware, id, .Load)
+                let factor = 0.08 + (cpu ?? 0.0).to_f32() * 0.005
+                let bg = ui.Color.mix_srgb(color(0x111924), color(MINT), factor)
+                let box = v.style(ui.Style {
+                    bg: .Some(bg), hover_bg: .Some(color(0x30545d)), radius: 6.0, border_w: 1.0,
+                    border: .Some(color(if selected == id { MINT } else { 0x2b3946 })),
+                    pad: ui.Insets.xy(7.0, 0.0),
+                })
+                v.row_ix(i, ui.Box { style: box, h: ui.Sizing.fixed(31.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+                    let label = caption(mut v, 11.5, if selected == id { MINT } else { MUTED }, true)
+                    let value = caption(mut v, 12.0, INK, true)
+                    v.text("index", "$i", label)
+                    v.text("usage", process_percent(cpu), value)
+                }
+                v.on_click(.Hardware(.Pick(id)))
+            }
+        }
+    }
+}
+
+priv fn hardware_bytes(used: Option<u64>, limit: Option<u64>) -> str {
+    let value = if used is .Some(bytes) { network_size(bytes.to_f64()) } else { "N/A" }
+    let capacity = if limit is .Some(bytes) { network_size(bytes.to_f64()) } else { "N/A" }
+    "$value / $capacity"
+}
+
+priv fn device_totals(mut v: ui.View<DashMsg>, h: HardwareSample, id: DeviceId) {
+    let .Some(reading) = device_reading(h, id) else { return }
+    match reading {
+        .Core(_) => (),
+        .Ram(m) => {
+            detail_pair(mut v, "Total physical memory", "${gib(m.total, 2)} GiB", INK)
+            detail_pair(mut v, "In use", "${gib(m.used, 2)} GiB", SKY)
+            detail_pair(mut v, "Available", "${gib(m.available, 2)} GiB", MINT)
+        },
+        .Gpu(g) => {
+            let (video, system): (Option<u64>, Option<u64>) = match g.adapter.capacity {
+                .Some(c) => (.Some(c.dedicated), .Some(c.shared)),
+                .None => (.None, .None),
+            }
+            detail_pair(mut v, "Dedicated   /   capacity", hardware_bytes(g.dedicated, video), SKY)
+            detail_pair(mut v, "Shared   /   capacity", hardware_bytes(g.shared, system), LILAC)
+        },
+        .Drive(d) => {
+            if d.capacity is .Some(c) {
+                detail_pair(mut v, "Used   /   capacity", "${gib(c.used, 2)} / ${gib(c.total, 2)} GiB", SKY)
+                detail_pair(mut v, "Available", "${gib(c.available, 2)} GiB", MINT)
+            }
+        },
+        .Link(link) => {
+            detail_pair(mut v, "Received counter", traffic_size(link.traffic.received, true), MINT)
+            detail_pair(mut v, "Sent counter", traffic_size(link.traffic.sent, true), LILAC)
+        },
+    }
+}
+
+priv fn hardware_details(mut v: ui.View<DashMsg>, state: Dashboard, point: ChartPoint,
+    ids: [DeviceId], selected: DeviceId, page: u64) {
+    let box = panel(mut v)
+    let view = state.hardware
+    v.col("details", ui.Box { style: box, gap: 8.0 }) { mut v =>
+        if view.group == .Cpu {
+            processor_tiles(mut v, point, ids, selected, page)
+        } else {
+            let heading = caption(mut v, 15.0, INK, true)
+            v.row("header", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                let title = match view.group {
+                    .Gpu => "Graphics adapters", .Disk => "Local drives", .Network => "Network interfaces",
+                    _ => "Memory breakdown",
+                }
+                v.text("title", title, heading)
+                device_pager(mut v, ids.len(), page)
+            }
+            device_totals(mut v, point.hardware, selected)
+            if view.group != .Memory {
+                let start = page * DEVICE_PAGE
+                for i in start..std.num.min(ids.len(), start + DEVICE_PAGE) {
+                    let id = ids[i]
+                    let chosen = selected == id
+                    let style = v.style(ui.Style {
+                        bg: .Some(color(if chosen { 0x1a383b } else { 0x111924 })),
+                        hover_bg: .Some(color(0x264151)), radius: 7.0, pad: ui.Insets.xy(12.0, 7.0),
+                    })
+                    v.row_ix(i, ui.Box { style, align: .Center, gap: 8.0 }) { mut v =>
+                        let name = caption(mut v, 13.0, if chosen { MINT } else { INK }, true)
+                        let label = device_label(point.hardware, id)
+                        v.text_box("name", fit_label(label, 38), .Fill, ui.Sizing.fixed(19.0), name)
+                        let current = device_value(point.hardware, id, view.sensor)
+                        v.text("data", sensor_text(view.sensor, current), name)
+                    }
+                    v.on_click(.Hardware(.Pick(id)))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_hardware(mut v: ui.View<DashMsg>, state: Dashboard, width: f32, compact: bool, extra: f32) {
+    let view = state.hardware
+    let ids = device_ids(view)
+    v.scroll("hardware-view", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+        hardware_tabs(mut v, view)
+        timeline_controls(mut v, state, compact)
+        let muted = caption(mut v, 14.0, MUTED, false)
+        let .Some(point) = state.points.get(state.cursor ?? last_index(state)) else {
+            v.text("waiting", "Measuring the first interval…", muted)
+            return
+        }
+        if ids.is_empty() {
+            v.text("empty", hardware_empty(point.hardware, view.group), muted)
+            return
+        }
+        let page = std.num.min(view.page, (ids.len() - 1) / DEVICE_PAGE)
+        let selected = view.selected ?? ids[0]
+        if compact {
+            device_graph(mut v, state, point.hardware, selected, width, 0.0)
+            hardware_details(mut v, state, point, ids, selected, page)
+            device_tiles(mut v, state, ids, selected, page, width)
+        } else {
+            let side: f32 = 300.0
+            v.row("plots", ui.Box { gap: 14.0 }) { mut v =>
+                v.col("main", ui.Box { gap: 14.0 }) { mut v =>
+                    device_graph(mut v, state, point.hardware, selected, width - side - 14.0, extra)
+                    hardware_details(mut v, state, point, ids, selected, page)
+                }
+                device_tiles(mut v, state, ids, selected, page, side)
+            }
+        }
+    }
+}

@@ -67,16 +67,20 @@ priv fn dashboard_header(mut v: ui.View<DashMsg>, state: Dashboard) {
         }
         let brand = caption(mut v, 24.0, INK, true)
         let status = caption(mut v, 13.0, MINT, true)
-        v.text("title", "SysMon", brand)
+        if v.width() >= 740.0 { v.text("title", "SysMon", brand) }
         if state.explorer.open {
             control(mut v, "overview", "‹  Overview", .Explore(.Back))
+        } else if state.hardware.open {
+            control(mut v, "overview", "‹  Overview", .Hardware(.Back))
         } else {
             control(mut v, "explore", "Processes  ›", .Explore(.Open))
+            control(mut v, "hardware", "Hardware  ›", .Hardware(.Open))
         }
         v.spacer("space", .Fill, .Hug)
         if state.replay {
             marker(mut v, "replay", color(MINT))
-            v.text("status", "History   /   Page ${state.page + 1}", status)
+            let page = "Page ${state.page + 1}"
+            v.text("status", if v.width() < 740.0 { page } else { "History   /   $page" }, status)
             if state.older { control(mut v, "older", "Older", .Older) }
             if state.page > 0 { control(mut v, "newer", "Newer", .Newer) }
         } else {

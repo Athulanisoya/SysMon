@@ -1,0 +1,87 @@
+namespace sysmon
+
+priv fn sensor_label(group: DeviceGroup, sensor: Sensor) -> str {
+    match sensor {
+        .Load => match group {
+            .Gpu => "Busiest engine",
+            .Memory | .Disk => "Capacity used",
+            _ => "Utilization",
+        },
+        .Used => "Used",
+        .Available => "Available",
+        .Temperature => "Temperature",
+        .Dedicated => "Dedicated memory",
+        .Shared => "Shared memory",
+        .Download => "Download",
+        .Upload => "Upload",
+    }
+}
+
+priv fn sensor_ink(group: DeviceGroup, sensor: Sensor) -> u32 {
+    match sensor {
+        .Temperature => GOLD,
+        .Shared | .Upload => LILAC,
+        .Dedicated | .Used => SKY,
+        .Available | .Download => MINT,
+        .Load => match group {
+            .Cpu => MINT,
+            .Gpu => SKY,
+            .Disk => GOLD,
+            _ => LILAC,
+        },
+    }
+}
+
+priv fn sensor_text(sensor: Sensor, value: Option<f64>) -> str {
+    let .Some(x) = value else { return "N/A" }
+    match sensor {
+        .Load => percentage(x),
+        .Temperature => "${std.text.fmt_f64_fixed(x, 1)} °C",
+        .Download | .Upload => "${network_size(x)}/s",
+        _ => network_size(x),
+    }
+}
+
+priv fn device_label(h: HardwareSample, id: DeviceId) -> str {
+    match id {
+        .Core(i) => "Logical CPU $i",
+        .Ram => "Physical memory",
+        .Gpu(luid, physical) => {
+            if device_reading(h, id) is .Some(.Gpu(g)) { return g.adapter.name.clone() }
+            "GPU ${std.text.fmt_hex_u64(luid, 8)} · $physical"
+        },
+        .Drive(letter) => {
+            if device_reading(h, id) is .Some(.Drive(d)) && d.label is .Some(label) && !label.is_empty() {
+                return "${d.drive}  $label"
+            }
+            let i = letter.to_u64() - 65
+            let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            "${letters[i..i + 1]}:"
+        },
+        .Link(luid) => {
+            if device_reading(h, id) is .Some(.Link(link)) { return link.name.clone() }
+            "Interface ${std.text.fmt_hex_u64(luid, 16)}"
+        },
+    }
+}
+
+priv fn hardware_empty(h: HardwareSample, group: DeviceGroup) -> str {
+    match group {
+        .Cpu => if h.cores_off { "Logical CPU monitoring is disabled." } else { "No logical CPU readings on this page." },
+        .Memory => "No physical memory readings on this page.",
+        .Gpu => if h.gpu_off { "GPU monitoring is disabled." } else { "No GPU adapters on this page." },
+        .Disk => "No local drives on this page.",
+        .Network => "No network interfaces on this page.",
+    }
+}
+
+priv fn device_context(h: HardwareSample, id: DeviceId) -> str {
+    let .Some(reading) = device_reading(h, id) else { return "Device absent from this sample" }
+    match reading {
+        .Core(_) => "${h.cores.len()} logical processors",
+        .Ram(m) => "${gib(m.total, 2)} GiB physical capacity",
+        .Gpu(g) => "LUID ${std.text.fmt_hex_u64(g.adapter.id.luid, 16)}   ·   Physical ${g.adapter.id.physical}",
+        .Drive(d) => if d.capacity is .Some(c) { "${gib(c.total, 2)} GiB capacity" } else { d.error ?? "Capacity unavailable" },
+        .Link(link) => "LUID ${std.text.fmt_hex_u64(link.luid, 16)}",
+    }
+}

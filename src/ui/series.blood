@@ -1,7 +1,7 @@
 namespace sysmon
 
 @derive(Copy, Eq)
-priv enum ChartSeries { Usage(ChartMetric), Download, Upload }
+priv enum ChartSeries { Usage(ChartMetric), Download, Upload, Device(DeviceId, Sensor) }
 
 @derive(Copy)
 priv struct Vertex {
@@ -23,6 +23,7 @@ priv struct Series {
 priv fn series_value(point: ChartPoint, series: ChartSeries) -> Option<f64> {
     match series {
         .Usage(metric) => chart_value(point, metric),
+        .Device(id, sensor) => device_value(point.hardware, id, sensor),
         .Download => if point.network is .Some(r) { .Some(r.download) } else { .None },
         .Upload => if point.network is .Some(r) { .Some(r.upload) } else { .None },
     }

@@ -1,0 +1,101 @@
+namespace sysmon
+
+test "hardware sensors read raw units and keep valid zeroes separate from missing data" {
+    let h = hardware_sample(example_history("now"))
+    assert device_value(h, .Core(0), .Load) == .Some(0.0)
+    assert device_value(h, .Core(1), .Load).is_none()
+    assert device_value(h, .Core(99), .Load).is_none()
+    assert device_value(h, .Ram, .Used) == .Some(4.0)
+    assert device_value(h, .Ram, .Available) == .Some(4.0)
+    assert device_value(h, .Ram, .Load) == .Some(50.0)
+    assert device_value(h, .Drive(67), .Load) == .Some(25.0)
+    assert device_value(h, .Drive(67), .Available) == .Some(32_212_254_720.0)
+    assert device_value(h, .Drive(67), .Used) == .Some(10_737_418_240.0)
+    assert device_value(h, .Gpu(42, 1), .Load) == .Some(25.0)
+    assert device_value(h, .Gpu(42, 1), .Dedicated) == .Some(536_870_912.0)
+    assert device_value(h, .Gpu(42, 1), .Shared) == .Some(0.0)
+    assert device_value(h, .Gpu(42, 1), .Temperature) == .Some(51.5)
+    assert device_value(h, .Link(1), .Download) == .Some(2048.0)
+    assert device_value(h, .Link(1), .Upload) == .Some(0.0)
+    assert device_value(h, .Link(1), .Temperature).is_none()
+}
+
+test "hardware rejects invalid counters temperatures and malformed drive names" {
+    let h = hardware_sample(example_history("now"))
+    h.gpus[0].adapter.temperature = .Some(0.0)
+    h.gpus[0].percent = .Some(110.0)
+    h.links[0].rates = .Some(TransferRates { download: -1.0, upload: 64.0 })
+    h.cores[0] = .Some(-2.0)
+    assert device_value(h, .Gpu(42, 1), .Temperature).is_none()
+    assert device_value(h, .Gpu(42, 1), .Load).is_none()
+    assert device_value(h, .Link(1), .Download).is_none()
+    assert device_value(h, .Link(1), .Upload) == .Some(64.0)
+    assert device_value(h, .Core(0), .Load).is_none()
+    h.disks[0].capacity = .None
+    assert device_value(h, .Drive(67), .Available).is_none()
+    for name in ["", "?", "C", "C?", "4:", "雪:"] {
+        h.disks[0].drive = name.clone()
+        assert drive_id(h.disks[0]).is_none()
+    }
+}
+
+test "hardware distinguishes adapters with identical names and changes in discovery order" {
+    let other = example_gpu_reading()
+    other.adapter.id.physical = 0
+    other.percent = .Some(91.0)
+    let link = test_network_reading()
+    link.luid = 55
+    link.rates = .None
+    let volume = test_volume()
+    volume.drive = "E:"
+    volume.reading = .ReadFailed(21)
+    let h = HardwareSample {
+        gpus: [move other, example_gpu_reading()],
+        links: [move link, test_network_reading()],
+        disks: [history_disk(move volume), history_disk(test_volume())],
+    }
+    assert device_value(h, .Gpu(42, 0), .Load) == .Some(91.0)
+    assert device_value(h, .Gpu(42, 1), .Load) == .Some(25.0)
+    assert device_value(h, .Gpu(1, 1), .Load).is_none()
+    assert device_value(h, .Link(55), .Download).is_none()
+    assert device_value(h, .Link(1), .Download) == .Some(2048.0)
+    assert device_value(h, .Drive(69), .Load).is_none()
+    assert device_value(h, .Drive(67), .Load) == .Some(25.0)
+}
+
+test "hardware alert marks respect device instance and metric" {
+    let row = example_history("now")
+    let a = test_alert(.Raised)
+    a.key = AlertKey { metric: .GpuTemp, id: 42, instance: 2 }
+    let other = test_alert(.Active)
+    other.key.metric = .ProcessCpu
+    row.alerts.push(move a)
+    row.alerts.push(move other)
+    let h = hardware_sample(row)
+    assert h.marks.len() == 1
+    assert sensor_alert(.Gpu(42, 2), .Temperature) == .Some(h.marks[0])
+    assert sensor_alert(.Gpu(42, 1), .Temperature) != .Some(h.marks[0])
+    assert sensor_alert(.Gpu(42, 2), .Load) != .Some(h.marks[0])
+    assert sensor_alert(.Gpu(42, 2), .Shared).is_none()
+    assert sensor_alert(.Link(7), .Download) != sensor_alert(.Link(7), .Upload)
+    assert sensor_alert(.Core(3), .Load) == .Some(AlertKey { metric: .Core, id: 3 })
+}
+
+test "hardware identity survives arbitrary interface order and unavailable readings" (seed: u64, mut t: std.Tape) {
+    let count = t.uint_span(2, 16)
+    let target = t.uint_span(1, count)
+    let rotation = t.uint_span(0, count - 1)
+    let h = HardwareSample {}
+    for i in 0..count {
+        let id = (i + rotation) % count + 1
+        let link = test_network_reading()
+        link.luid = id
+        link.rates = if id % 3 == 0 { .None } else { .Some(TransferRates {
+            download: id.to_f64() * 32.0, upload: 0.0,
+        }) }
+        h.links.push(move link)
+    }
+    let expected: Option<f64> = if target % 3 == 0 { .None } else { .Some(target.to_f64() * 32.0) }
+    assert device_value(h, .Link(target), .Download) == expected
+    assert device_value(h, .Link(count + 1), .Download).is_none()
+}
